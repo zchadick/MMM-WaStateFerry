@@ -190,6 +190,14 @@ Notes on `terminalsailingspace`:
 - Pick the `SpaceForArrivalTerminals[]` entry whose `TerminalID` (or `ArrivalTerminalIDs`)
   matches the arriving terminal; use `DriveUpSpaceCount` and `MaxSpaceCount`. `IsCancelled`
   is one of two cancellation sources (see notes on cancellations above).
+- While two sailings are both in the feed, the later one's count doesn't drop until the earlier
+  one is full (41 days of logged data: 1 exception, by 2 cars). Once a sailing leaves the feed
+  (~its scheduled time), the next sailing starts filling right away, full or not (91% within
+  15 min, even with >20 spaces left on the earlier one). So when an earlier sailing has left the
+  feed, the next one filling says nothing about whether it was full. Whether WSF still loads a
+  late boat after it leaves the feed isn't in the data.
+- Counts are often still falling fast (15–40 per snapshot) when a sailing drops off, so the
+  last count seen is usually higher than what the boat actually sailed with.
 - Matched to scheduled sailings on departure time only (WSF sometimes swaps vessels).
 
 Reference only (not used by the module): `/terminals/rest/terminalbasics` (terminal ID →
@@ -262,7 +270,10 @@ calls after a restart.
 - **Departed:** the boat actually left. A boat still at the dock for its sailing stays
   upcoming even if late. With no real data (e.g. after a restart), the estimate decides.
 - **Spaces after departure:** the last count seen before the sailing dropped off the space
-  feed (i.e. before its scheduled time).
+  feed (i.e. before its scheduled time). The same last-seen count is shown for a **late sailing
+  still at the dock** once it leaves the feed. It freezes while the next sailing's live count
+  keeps dropping, so a late boat can show more open spaces than the boat after it. Known
+  behavior, accepted (no display change).
 - **Cancellations**, from two sources:
   - The space feed's `IsCancelled`, remembered once seen.
   - **Removed sailings:** a sailing in today's timetable but missing from `scheduletoday` is

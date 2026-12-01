@@ -106,7 +106,7 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
 - `python/test_events.py` (Python, `unittest`; run `python3 -m unittest discover -s tests/python`
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
-  raw rows, weather (coordinates from WSDOT and its failures, current and backfill requests,
+  raw rows, events (request, paging, errors, skipped without a key, 6-hour interval), weather (coordinates from WSDOT and its failures, current and backfill requests,
   Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
   (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
   stopping the run before any call, phase 1 limits under the Enterprise free cap), table
@@ -556,8 +556,18 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   row per call. Durations, geometry and raw responses are never stored. Calls happen only when
   the guards in "Keeping traffic free" allow; a skipped run logs why and writes nothing. Uses
   `apiKeys.google`; without it the collector fails clearly (the others still run).
+- **Events** (`events_events.py`): Ticketmaster Discovery API, upcoming events for the next 60
+  days within 1 mile of a point between Lumen Field and T-Mobile Park (covers both stadiums and
+  the Lumen Field Event Center), sorted by date, 200 per page, at most 5 pages. Raw responses
+  stored unchanged, one row per page: `FERRY_COVARIATES.event_snapshots(id, snapshot_utc, page,
+  http_status, body)`; an error response is stored and ends that run. Called at most once every
+  6 hours (counted from the last HTTP 200 snapshot). Filtering to the venues that matter,
+  deduplicating by event ID, and tracking changes happen in processing. Uses
+  `apiKeys.ticketmaster`; **until the owner adds a key, the collector is skipped** (logs why,
+  touches nothing). Past events (backfill) aren't built yet.
 - **Settings** (`events_common.read_settings`): from the MMM-WaStateFerry sailings entry in
-  `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `route.departingTerminalID` / `arrivingTerminalID`, and
+  `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `apiKeys.ticketmaster` (events
+  only), `route.departingTerminalID` / `arrivingTerminalID`, and
   `predictionDb.host` / `user` / `password` (optional `port`). Default path: the MagicMirror
   install the module sits in (`../../../config/config.js` from `predictive_helpers/`);
   `FERRY_CONFIG=/path/to/config.js` overrides it (e.g. on the NAS). A missing value stops the

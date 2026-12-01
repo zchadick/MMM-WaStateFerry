@@ -17,6 +17,7 @@ sys.path.insert(0, HELPERS)
 import events_bulletins  # noqa: E402
 import events_collect  # noqa: E402
 import events_common  # noqa: E402
+import events_events  # noqa: E402
 import events_traffic  # noqa: E402
 import events_weather  # noqa: E402
 
@@ -103,7 +104,7 @@ class ReadSettingsTest(unittest.TestCase):
         finally:
             os.unlink(path)
         self.assertEqual(settings, {
-            "wsdot_key": "TEST-KEY", "google_key": None, "departing_terminal_id": 3, "arriving_terminal_id": 7,
+            "wsdot_key": "TEST-KEY", "google_key": None, "ticketmaster_key": None, "departing_terminal_id": 3, "arriving_terminal_id": 7,
             "db_host": "db-host", "db_port": 3306, "db_user": "db-user", "db_password": "p@ss/word!"})
 
     def test_port_is_read_when_set(self):
@@ -263,7 +264,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("working: 2 row(s) written", lines)
 
     def test_every_collector_is_registered(self):
-        self.assertEqual([name for name, _ in events_collect.COLLECTORS], ["bulletins", "weather", "traffic"])
+        self.assertEqual([name for name, _ in events_collect.COLLECTORS], ["bulletins", "weather", "traffic", "events"])
 
 
 TRAFFIC_SETTINGS = dict(SETTINGS, google_key="G-KEY")
@@ -372,6 +373,57 @@ class TrafficTest(unittest.TestCase):
         self.assertLess(events_traffic.MONTHLY_LIMIT, 1000)
         self.assertLessEqual(events_traffic.DAILY_LIMIT * 31, 1000)
         self.assertLessEqual(events_traffic.DAILY_LIMIT, 32)   # below the Google Cloud quota
+
+
+EVENT_SETTINGS = dict(SETTINGS, ticketmaster_key="TM-KEY")
+
+
+def page_body(page, total):
+    return '{"_embedded": {"events": []}, "page": {"number": %d, "totalPages": %d}}' % (page, total)
+
+
+class EventsLastConnection(FakeConnection):
+    """Answers the interval check with the last successful snapshot time."""
+
+    def __init__(self, last=None):
+        super().__init__(select_result=[(last,)])
+
+
+class EventsTest(unittest.TestCase):
+    def test_asks_for_the_next_60_days_within_a_mile_of_the_stadiums(self):
+        urls = []
+        events_events.build_rows(EVENT_SETTINGS, lambda url: (urls.append(url), (200, page_body(0, 1)))[1], NOW)
+        self.assertEqual(urls, ["https://app.ticketmaster.com/discovery/v2/events.json?apikey=TM-KEY"
+                                "&latlong=47.5935%2C-122.3325&radius=1&unit=miles"
+                                "&startDateTime=2026-11-10T20%3A30%3A00Z&endDateTime=2027-01-09T20%3A30%3A00Z"
+                                "&size=200&page=0&sort=date%2Casc"])
+
+    def test_every_page_is_stored_raw_up_to_the_page_cap(self):
+        rows = events_events.build_rows(EVENT_SETTINGS, lambda url: (200, page_body(0, 3)), NOW)
+        self.assertEqual([r[:3] for r in rows], [[NOW, 0, 200], [NOW, 1, 200], [NOW, 2, 200]])
+        rows = events_events.build_rows(EVENT_SETTINGS, lambda url: (200, page_body(0, 50)), NOW)
+        self.assertEqual(len(rows), events_events.MAX_PAGES)
+
+    def test_an_error_is_stored_and_ends_the_run(self):
+        rows = events_events.build_rows(EVENT_SETTINGS, lambda url: (429, "rate limited"), NOW)
+        self.assertEqual(rows, [[NOW, 0, 429, "rate limited"]])
+
+    def test_without_a_key_the_collector_is_skipped_and_touches_nothing(self):
+        conn, lines = FakeConnection(), []
+        self.assertEqual(events_events.collect(SETTINGS, conn, fetch=None, now=NOW, log=lines.append), 0)
+        self.assertEqual(conn.statements, [])
+        self.assertIn("no apiKeys.ticketmaster", lines[0])
+
+    def test_calls_at_most_once_per_interval(self):
+        calls = []
+        fetch = lambda url: (calls.append(url), (200, page_body(0, 1)))[1]
+        recent = EventsLastConnection(last=NOW - datetime.timedelta(hours=5))
+        self.assertEqual(events_events.collect(EVENT_SETTINGS, recent, fetch=fetch, now=NOW), 0)
+        self.assertEqual(calls, [])
+        due = EventsLastConnection(last=NOW - datetime.timedelta(hours=6))
+        self.assertEqual(events_events.collect(EVENT_SETTINGS, due, fetch=fetch, now=NOW), 1)
+        self.assertIn("CREATE TABLE IF NOT EXISTS `FERRY_COVARIATES`.`event_snapshots`", due.statements[1])
+        self.assertTrue(due.statements[-1].startswith("INSERT INTO `FERRY_COVARIATES`.`event_snapshots`"))
 
 
 class InsertOnlyTest(unittest.TestCase):

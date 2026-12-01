@@ -465,8 +465,6 @@ backfill), and it's checked against the code before merging.
 |---|---|---|---|---|
 | **Weather** at both terminals: hourly temperature, precipitation, cloud cover, WMO weather code | Good weather brings more riders at some times of year | **Open-Meteo** (by coordinates) | Free, no key, non-commercial use; ~10,000 calls/day allowed | Yes: archive back to 1940; the most recent days via the forecast API's past days |
 | **Traffic** leading to and from each terminal | Slow traffic leaving a terminal slows unloading and loading, causing backups | **Google Routes API**: traffic-aware vs. normal travel time (WSDOT's API doesn't have the road traffic needed) | Traffic-aware requests bill as Routes **Pro**: 5,000 free/month, then $10 per 1,000. 2 routes every 15 min during service hours ≈ 4,800/month (free); every 5 min around the clock ≈ 17,000 (~$120/month). Billing account required. | No (no historical traffic) |
-| **Holidays** | e.g. summer 3-day weekends bring more vehicles | Python `holidays` library (`US`, subdivision `WA`) | Free, computed locally | Yes |
-| **School calendars** | School breaks change ridership | No calendar feeds exist (Bainbridge Island SD, Seattle Public Schools): a small hand-maintained table from the districts' yearly calendars (OSPI also lists statewide breaks) | Free; update yearly | Yes |
 | **Events** at **Lumen Field** and **T-Mobile Park** only (a short walk from Colman Dock) | Game and concert traffic delays sailings | **Ticketmaster Discovery API** (free key) for upcoming events | 5,000 calls/day | Later: past events from team schedules (MLB's free stats API for the Mariners; a small hand-entered table for others) |
 | **WSF bulletins** | WSF posts notices when there are problems | **The WSDOT API already used**: `schedule/rest/alerts` (active alerts: ID, type, affected routes, publish date, text) and `terminals/rest/terminalbulletins/{id}` | Free, same key | No (only active alerts are listed); poll ~every 15 min, dedupe by bulletin ID in processing |
 
@@ -487,7 +485,7 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   inserts, each source on its own interval), plus a **nightly processing job** after service
   ends that turns the day's raw data into derived tables: one row per sailing (scheduled and
   actual departure, delay, vessel, cancelled), each sailing's fill curve, and the matching
-  weather, traffic, holiday, event, and bulletin features. These jobs need little CPU.
+  weather, traffic, event, and bulletin features. These jobs need little CPU.
 - **Raw data is kept; derived data goes in derived tables.** How derived data is written
   (inserted, versioned, or rebuilt) is still to be decided. Prefer doing processing as SQL
   inside MariaDB, including across databases (e.g. `INSERT INTO <derived db>.<table> SELECT
@@ -500,13 +498,11 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   simple regex written for this config, failing clearly if a value isn't found. New collector
   settings (e.g. Google Maps and Ticketmaster keys) go in the sailings entry's `apiKeys`.
 - **Order of work:** set up collection for all sources first; then backfill what can be
-  backfilled (weather, holidays, school calendars, events) to the start of logging
-  (Oct 20, 2026).
+  backfilled (weather, events) to the start of logging (Oct 20, 2026).
 
 ### Collection (covariates)
 
 - **Four signals are collected on a schedule:** bulletins, weather, traffic, and events.
-  (Holidays and school calendars are computed or hand-maintained, not polled.)
 - **Every ~30 minutes**, all four, into the **`FERRY_COVARIATES`** database (same server as
   `FERRY`). Insert-only, like `FERRY`: collectors never update or delete rows.
 - **Scripts** (Python, in `predictive_helpers/`), all prefixed `events_`:
@@ -565,6 +561,13 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
 - **Prediction data collection and processing:** see "Prediction data".
 - **Delay prediction** and **fill prediction** (modeling): after the data is collected and
   processed; run ad hoc on more powerful machines, outside this module.
+  - **Modeling backlog:** covariates that don't need collecting, built by the modeling code
+    when it runs:
+    - **Holidays:** Python `holidays` library (`US`, subdivision `WA`), including observed
+      days; e.g. summer 3-day weekends bring more vehicles.
+    - **School calendars:** school breaks change ridership. No calendar feeds exist
+      (Bainbridge Island SD, Seattle Public Schools): a small hand-maintained file from the
+      districts' yearly calendars (OSPI also lists statewide breaks), updated yearly.
 
 ## Rejected ideas
 

@@ -39,10 +39,9 @@ class NasRunTest(unittest.TestCase):
         with open(path) as f:
             return f.read()
 
-    def test_each_job_runs_its_script_and_logs_its_output(self):
+    def test_the_collect_job_runs_the_collectors_and_logs_their_output(self):
         self.assertEqual(self.run_job("collect").returncode, 0)
-        self.assertEqual(self.run_job("process").returncode, 0)
-        self.assertEqual(self.read(self.ran), "-B events_collect.py\n-B process_nightly.py\n")
+        self.assertEqual(self.read(self.ran), "-B events_collect.py\n")
         self.assertEqual(self.read(os.path.join(self.logs, "collect.log")), "job output\n")
         self.assertFalse(os.path.exists(os.path.join(self.logs, "collect.lock")))  # lock released
 
@@ -62,8 +61,6 @@ class NasRunTest(unittest.TestCase):
         self.assertEqual(self.run_job("collect").returncode, 0)
         self.assertFalse(os.path.exists(self.ran))
         self.assertIn("skipped, the previous run is still going", self.read(os.path.join(self.logs, "collect.log")))
-        self.run_job("process")   # other jobs aren't blocked
-        self.assertEqual(self.read(self.ran), "-B process_nightly.py\n")
 
     def test_a_lock_older_than_two_hours_is_taken_over(self):
         lock = os.path.join(self.logs, "collect.lock")

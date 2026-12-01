@@ -2,7 +2,6 @@
 # Runs one prediction-data job on the NAS, for DSM Task Scheduler (see CLAUDE.md "Prediction data").
 #
 #   bash nas_run.sh collect    # the covariate collectors (scheduled every 30 min)
-#   bash nas_run.sh process    # the nightly processing job (scheduled once, after service ends)
 #
 # - Uses the module's .venv Python if there is one, else python3 (PYTHON overrides both).
 # - Appends everything to logs/<job>.log next to this script; past 5 MB the log moves to
@@ -17,8 +16,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 job="${1:-}"
 case "$job" in
   collect) script="events_collect.py" ;;
-  process) script="process_nightly.py" ;;
-  *) echo "usage: nas_run.sh collect|process" >&2; exit 2 ;;
+  *) echo "usage: nas_run.sh collect" >&2; exit 2 ;;
 esac
 
 python="${PYTHON:-}"

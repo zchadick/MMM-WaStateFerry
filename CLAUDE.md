@@ -101,6 +101,8 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
 - `gpio.test.js`: GPIO settings, the helper supervisor (restarts, memory backstop, LED timing,
   stop), the Python helper against a stand-in gpiozero (skipped without python3), and
   node_helper's STATUS problems, REFRESH, buttons, and cooldown.
+- `python/test_nas_run.py` (Python): the NAS job wrapper with a stand-in Python: which script
+  each job runs, logging, exit codes, the lock (skip, and take over a stale one), log rotation.
 - `python/test_events.py` (Python, `unittest`; run `python3 -m unittest discover -s tests/python`
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
@@ -566,7 +568,25 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   in the module folder (git-ignored): `python3 -m venv .venv && .venv/bin/pip install PyMySQL`.
   Then from `predictive_helpers/`: `../.venv/bin/python events_collect.py` (all collectors;
   exit code 1 if any failed) or `../.venv/bin/python events_bulletins.py` (one collector).
-  NAS scheduling (every ~30 min) is still to be set up.
+- **Scheduling on the NAS** (`predictive_helpers/nas_run.sh`, for DSM Task Scheduler; set up by
+  the owner, not yet done): `bash nas_run.sh collect` runs the collectors and
+  `bash nas_run.sh process` the nightly processing job. It uses the module's `.venv` Python if
+  present, else `python3` (`PYTHON` overrides); appends all output to
+  `predictive_helpers/logs/<job>.log` (git-ignored; past 5 MB moved to `<job>.log.1`;
+  `FERRY_LOG_DIR` overrides the folder); skips a run while the same job is still running (a
+  lock directory, taken over after 2 hours); and exits with the job's exit code. Tested in
+  `tests/python/test_nas_run.py` with a stand-in Python. Setup steps:
+  1. Clone the repo on the NAS, check out the branch, and copy `config.js` there; set
+     `FERRY_CONFIG` in the task if it isn't at `../../../config/config.js`.
+  2. Check `python3 --version` over SSH. The code needs **3.9+** (`zoneinfo`); if DSM's Python
+     is older, install a newer Python package or run in Docker. Then
+     `python3 -m venv .venv && .venv/bin/pip install PyMySQL` in the module folder.
+  3. Control Panel → Task Scheduler → Create → Scheduled Task → User-defined script, as the
+     user that owns the clone (not root): **collect** daily, every 30 minutes from 00:00 to
+     23:30, `bash /volume1/<path>/MMM-WaStateFerry/predictive_helpers/nas_run.sh collect`;
+     **process** daily at 03:00 (after service ends at ~1:30 AM),
+     `bash …/nas_run.sh process`. Turn on "Send run details by email … only when the script
+     terminates abnormally".
 
 ### Keeping traffic free (owner's requirement)
 

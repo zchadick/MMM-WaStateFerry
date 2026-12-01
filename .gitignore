@@ -39,3 +39,4 @@ map_cache/
 # Python (predictive_helpers)
 .venv/
 __pycache__/
+predictive_helpers/logs/

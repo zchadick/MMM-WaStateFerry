@@ -17,6 +17,7 @@ sys.path.insert(0, HELPERS)
 import events_bulletins  # noqa: E402
 import events_collect  # noqa: E402
 import events_common  # noqa: E402
+import events_traffic  # noqa: E402
 import events_weather  # noqa: E402
 
 # Shaped like the real config.js: other modules, a map entry first, then the sailings entry
@@ -102,7 +103,7 @@ class ReadSettingsTest(unittest.TestCase):
         finally:
             os.unlink(path)
         self.assertEqual(settings, {
-            "wsdot_key": "TEST-KEY", "departing_terminal_id": 3, "arriving_terminal_id": 7,
+            "wsdot_key": "TEST-KEY", "google_key": None, "departing_terminal_id": 3, "arriving_terminal_id": 7,
             "db_host": "db-host", "db_port": 3306, "db_user": "db-user", "db_password": "p@ss/word!"})
 
     def test_port_is_read_when_set(self):
@@ -117,6 +118,13 @@ class ReadSettingsTest(unittest.TestCase):
         try:
             with self.assertRaisesRegex(events_common.SettingsError, r"apiKeys\.wsdot not found"):
                 events_common.read_settings(path)
+        finally:
+            os.unlink(path)
+
+    def test_the_google_key_is_read_when_present(self):
+        path = write_config(SAMPLE_CONFIG.replace('wsdot: "TEST-KEY"', 'wsdot: "TEST-KEY", google: "G-KEY"'))
+        try:
+            self.assertEqual(events_common.read_settings(path)["google_key"], "G-KEY")
         finally:
             os.unlink(path)
 
@@ -255,7 +263,115 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("working: 2 row(s) written", lines)
 
     def test_every_collector_is_registered(self):
-        self.assertEqual([name for name, _ in events_collect.COLLECTORS], ["bulletins", "weather"])
+        self.assertEqual([name for name, _ in events_collect.COLLECTORS], ["bulletins", "weather", "traffic"])
+
+
+TRAFFIC_SETTINGS = dict(SETTINGS, google_key="G-KEY")
+ROUTES_OK = '{"routes": [{"duration": "128s", "staticDuration": "113s"}]}'
+
+
+def traffic_post(calls, response=(200, ROUTES_OK)):
+    def post(url, payload, headers):
+        calls.append((url, payload, headers))
+        return response
+    return post
+
+
+class TrafficConnection(FakeConnection):
+    """Answers the guards' reads: the last call's time, then the day's and month's call counts."""
+
+    def __init__(self, last=None, today=0, month=0):
+        super().__init__()
+        self.answers = [[(last,)], [(today,)], [(month,)]]
+
+    def cursor(self):
+        cursor = super().cursor()
+        conn = self
+        cursor.fetchall = lambda: conn.answers.pop(0)
+        return cursor
+
+
+# 2026-12-01 19:00 UTC = 11:00 Seattle (PST)
+DAY = datetime.datetime(2026, 12, 1, 19, 0)
+
+
+class TrafficTest(unittest.TestCase):
+    def test_one_pro_only_request_per_terminal_asking_only_for_the_two_durations(self):
+        calls = []
+        rows = events_traffic.build_rows(TRAFFIC_SETTINGS, traffic_post(calls), DAY)
+        self.assertEqual(len(calls), 2)
+        for url, payload, headers in calls:
+            self.assertEqual(url, "https://routes.googleapis.com/directions/v2:computeRoutes")
+            self.assertEqual(headers, {"X-Goog-Api-Key": "G-KEY", "X-Goog-FieldMask": "routes.duration,routes.staticDuration"})
+            # Exactly these keys: anything else (tolls, two-wheeler, large vehicle, polyline traffic,
+            # extra computations) could move the call to the Enterprise SKU
+            self.assertEqual(set(payload), {"origin", "destination", "travelMode", "routingPreference"})
+            self.assertEqual((payload["travelMode"], payload["routingPreference"]), ("DRIVE", "TRAFFIC_AWARE"))
+        self.assertEqual([c[1]["origin"]["location"]["latLng"] for c in calls], [
+            {"latitude": 47.6230914, "longitude": -122.5110112},   # terminal 3 (Bainbridge) departs first
+            {"latitude": 47.603136, "longitude": -122.3376466}])
+        self.assertEqual(rows, [[DAY, 3, "out", 1.133, 200, None], [DAY, 7, "out", 1.133, 200, None]])
+
+    def test_only_the_score_is_kept_never_travel_times_or_raw_responses(self):
+        rows = events_traffic.build_rows(TRAFFIC_SETTINGS, traffic_post([]), DAY)
+        for row in rows:
+            self.assertFalse(any(isinstance(v, str) and ("128" in v or "routes" in v) for v in row), row)
+        self.assertEqual(events_traffic.COLUMNS, ["snapshot_utc", "terminal_id", "direction", "ratio", "http_status", "error"])
+
+    def test_failures_store_no_score_and_a_short_error(self):
+        self.assertEqual(events_traffic.score(None, None), (None, "no response"))
+        self.assertEqual(events_traffic.score(403, "x" * 900), (None, "x" * 500))
+        self.assertEqual(events_traffic.score(200, '{"routes": []}')[0], None)
+        self.assertEqual(events_traffic.score(200, '{"routes": [{"duration": "5s", "staticDuration": "0s"}]}'),
+                         (None, "zero no-traffic duration"))
+
+    def test_a_missing_google_key_fails_clearly(self):
+        with self.assertRaisesRegex(events_traffic.TrafficError, r"apiKeys\.google not found"):
+            events_traffic.build_rows(SETTINGS, traffic_post([]), DAY)
+
+    def test_terminals_without_a_route_are_not_called(self):
+        calls = []
+        rows = events_traffic.build_rows(dict(TRAFFIC_SETTINGS, departing_terminal_id=1), traffic_post(calls), DAY)
+        self.assertEqual([r[1] for r in rows], [7])
+
+    def test_service_hours_are_4_30_am_to_1_30_am_seattle_time(self):
+        pst = lambda h, m: datetime.datetime(2026, 12, 2, h, m) + datetime.timedelta(hours=8)  # Seattle → UTC
+        self.assertTrue(events_traffic.in_service_hours(pst(4, 30)))
+        self.assertTrue(events_traffic.in_service_hours(pst(23, 59)))
+        self.assertTrue(events_traffic.in_service_hours(pst(1, 29)))
+        self.assertFalse(events_traffic.in_service_hours(pst(1, 30)))
+        self.assertFalse(events_traffic.in_service_hours(pst(4, 29)))
+
+    def test_collect_calls_and_inserts_when_every_guard_allows_it(self):
+        conn = TrafficConnection(last=DAY - datetime.timedelta(minutes=90), today=10, month=100)
+        calls = []
+        self.assertEqual(events_traffic.collect(TRAFFIC_SETTINGS, conn, post=traffic_post(calls), now=DAY, log=lambda _: None), 2)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("CREATE TABLE IF NOT EXISTS `FERRY_COVARIATES`.`traffic_scores`", conn.statements[1])
+        self.assertTrue(conn.statements[-1].startswith("INSERT INTO `FERRY_COVARIATES`.`traffic_scores`"))
+        # The day and month counts start at Pacific midnight (08:00 UTC in PST)
+        self.assertEqual(conn.params[3:5], [(datetime.datetime(2026, 12, 1, 8, 0),), (datetime.datetime(2026, 12, 1, 8, 0),)])
+
+    def test_each_guard_stops_the_run_before_any_call(self):
+        cases = [
+            (dict(), DAY.replace(hour=11), "outside service hours"),   # 03:00 Seattle
+            (dict(last=DAY - datetime.timedelta(minutes=60)), DAY, "under 90 min ago"),
+            (dict(today=27), DAY, "daily limit (28 calls) reached"),
+            (dict(today=0, month=899), DAY, "monthly limit (900 calls) reached"),
+        ]
+        for guard, now, expected in cases:
+            calls, lines = [], []
+            conn = TrafficConnection(**guard)
+            self.assertEqual(events_traffic.collect(TRAFFIC_SETTINGS, conn, post=traffic_post(calls), now=now, log=lines.append), 0)
+            self.assertEqual(calls, [], expected)
+            self.assertIn(expected, lines[0])
+            self.assertFalse(any(s.startswith("INSERT") for s in conn.statements))
+
+    def test_phase_1_limits_stay_free_even_if_billed_as_enterprise(self):
+        # 1,000 free Enterprise calls a month; the monthly guard and 31 full days both stay under it
+        self.assertLess(events_traffic.MONTHLY_LIMIT, 1000)
+        self.assertLessEqual(events_traffic.DAILY_LIMIT * 31, 1000)
+        self.assertLessEqual(events_traffic.DAILY_LIMIT, 32)   # below the Google Cloud quota
 
 
 class InsertOnlyTest(unittest.TestCase):

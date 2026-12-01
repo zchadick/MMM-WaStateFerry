@@ -6,15 +6,19 @@ MMM-WaStateFerry sailings entry. Data goes to the FERRY_COVARIATES database, ins
 nothing here updates or deletes rows.
 
 Needs PyMySQL (pip install PyMySQL). Written for Python 3.9+.
+
+FERRY_COVARIATES_DB overrides the database name, for development runs (e.g. FERRY_DEV) that
+must not add test rows to the real tables.
 """
 
 import datetime
+import json
 import os
 import re
 import urllib.error
 import urllib.request
 
-DATABASE = "FERRY_COVARIATES"
+DATABASE = os.environ.get("FERRY_COVARIATES_DB", "FERRY_COVARIATES")
 WSDOT_API = "https://www.wsdot.wa.gov/ferries/api"
 HTTP_TIMEOUT_S = 30
 CONNECT_TIMEOUT_S = 10
@@ -34,8 +38,14 @@ def _find(pattern, text, name):
     return match.group(1)
 
 
+def _optional(pattern, text):
+    match = re.search(pattern, text, re.S)
+    return match.group(1) if match else None
+
+
 def read_settings(path=None):
-    """The collectors' settings from config.js: WSDOT key, route terminal IDs, and DB settings."""
+    """The collectors' settings from config.js: API keys, route terminal IDs, and DB settings.
+    Keys only some collectors need (google) are None when missing; those collectors fail clearly."""
     path = path or os.environ.get("FERRY_CONFIG", DEFAULT_CONFIG)
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -43,6 +53,7 @@ def read_settings(path=None):
     port = re.search(r"\bport\s*:\s*(\d+)", db)
     return {
         "wsdot_key": _find(r"\bwsdot\s*:\s*\"([^\"]*)\"", text, "apiKeys.wsdot"),
+        "google_key": _optional(r"\bgoogle\s*:\s*\"([^\"]*)\"", text),
         "departing_terminal_id": int(_find(r"\bdepartingTerminalID\s*:\s*(\d+)", text, "route.departingTerminalID")),
         "arriving_terminal_id": int(_find(r"\barrivingTerminalID\s*:\s*(\d+)", text, "route.arrivingTerminalID")),
         "db_host": _find(r"\bhost\s*:\s*\"([^\"]*)\"", db, "predictionDb.host"),
@@ -59,6 +70,19 @@ def fetch(url):
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
             return response.status, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as error:  # an HTTP error still has a status and a body worth keeping
+        return error.code, error.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError):
+        return None, None
+
+
+def post_json(url, payload, headers):
+    """POST a JSON body. Returns (http_status, body_text); (None, None) if no response arrived."""
+    request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST",
+                                     headers={"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            return response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
         return error.code, error.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError):
         return None, None

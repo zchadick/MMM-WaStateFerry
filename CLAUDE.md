@@ -105,7 +105,9 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
   raw rows, weather (coordinates from WSDOT and its failures, current and backfill requests,
-  Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), table
+  Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
+  (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
+  stopping the run before any call, phase 1 limits under the Enterprise free cap), table
   creation and inserts, the runner continuing past a failing collector, and an insert-only
   check of the collector code.
 - `delays.test.js`: delay tracking and the end-of-day / new-day flush, through
@@ -464,14 +466,14 @@ backfill), and it's checked against the code before merging.
 | Data | Why | Source | Limits / cost | Backfill |
 |---|---|---|---|---|
 | **Weather** at both terminals: hourly temperature, precipitation, cloud cover, WMO weather code | Good weather brings more riders at some times of year | **Open-Meteo** (by coordinates) | Free, no key, non-commercial use; ~10,000 calls/day allowed | Yes: archive back to 1940; the most recent days via the forecast API's past days |
-| **Traffic** leading to and from each terminal | Slow traffic leaving a terminal slows unloading and loading, causing backups | **Google Routes API**: traffic-aware vs. normal travel time (WSDOT's API doesn't have the road traffic needed) | Traffic-aware requests bill as Routes **Pro**: 5,000 free/month, then $10 per 1,000. 2 routes every 15 min during service hours ≈ 4,800/month (free); every 5 min around the clock ≈ 17,000 (~$120/month). Billing account required. | No (no historical traffic) |
+| **Traffic** leaving each terminal (Seattle and Bainbridge, outbound only: unloading is the main factor) | Slow traffic leaving a terminal slows unloading and loading, causing backups | **Google Routes API**: traffic-aware vs. normal travel time (WSDOT's API doesn't have the road traffic needed) | Traffic-aware requests bill as Routes **Pro**: 5,000 free/month, then $10 per 1,000. **Must stay free** (see "Keeping traffic free"). Billing account required. | No (no historical traffic) |
 | **Events** at **Lumen Field** and **T-Mobile Park** only (a short walk from Colman Dock) | Game and concert traffic delays sailings | **Ticketmaster Discovery API** (free key) for upcoming events | 5,000 calls/day | Later: past events from team schedules (MLB's free stats API for the Mariners; a small hand-entered table for others) |
 | **WSF bulletins** | WSF posts notices when there are problems | **The WSDOT API already used**: `schedule/rest/alerts` (active alerts: ID, type, affected routes, publish date, text) and `terminals/rest/terminalbulletins/{id}` | Free, same key | No (only active alerts are listed); poll ~every 15 min, dedupe by bulletin ID in processing |
 
 **Traffic is stored only as a score.** Google restricts caching or storing most Maps content
 (lat/lng at most 30 days; stored travel times are a grey area). So raw traffic data isn't kept
-beyond what processing needs: only a derived **score of general traffic conditions** to and
-from each terminal is stored, never detailed data for specific routes or road segments.
+beyond what processing needs: only a derived **score of general traffic conditions** leaving
+each terminal is stored, never detailed data for specific routes or road segments.
 Because nothing in `FERRY` can be deleted, raw traffic responses are **never written to
 `FERRY`**: the collector computes the score in memory and writes only the score.
 
@@ -540,21 +542,53 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   (`CREATE DATABASE/TABLE IF NOT EXISTS`). Only the owner deletes data there; collectors and
   any code Claude writes are insert-only (a test checks the collector code for delete, drop,
   truncate, update, replace, or alter statements).
+- **Traffic** (`events_traffic.py`): one Google Routes `computeRoutes` call per terminal for a
+  fixed **outbound** route, the first stretch cars drive when unloading (end points set by the
+  owner in Google Maps, as coordinates in `ROUTES`): **Seattle** (terminal 7) Alaskan Wy &
+  Marion St → S King St & Alaskan Way S; **Bainbridge** (terminal 3) the passenger terminal →
+  WA-305 & Winslow Way E. The request asks only for `routes.duration,routes.staticDuration`
+  (field mask), driving, `TRAFFIC_AWARE`, no departure time. **Score** = traffic-aware ÷
+  no-traffic duration (1.0 = free-flowing), rounded to 3 decimals. Table
+  `FERRY_COVARIATES.traffic_scores(id, snapshot_utc, terminal_id, direction ("out"), ratio
+  (NULL on failure), http_status (NULL if no response), error (short message on failure))`: one
+  row per call. Durations, geometry and raw responses are never stored. Calls happen only when
+  the guards in "Keeping traffic free" allow; a skipped run logs why and writes nothing. Uses
+  `apiKeys.google`; without it the collector fails clearly (the others still run).
 - **Settings** (`events_common.read_settings`): from the MMM-WaStateFerry sailings entry in
-  `config.js`: `apiKeys.wsdot`, `route.departingTerminalID` / `arrivingTerminalID`, and
+  `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `route.departingTerminalID` / `arrivingTerminalID`, and
   `predictionDb.host` / `user` / `password` (optional `port`). Default path: the MagicMirror
   install the module sits in (`../../../config/config.js` from `predictive_helpers/`);
   `FERRY_CONFIG=/path/to/config.js` overrides it (e.g. on the NAS). A missing value stops the
-  run with an error naming the setting.
+  run with an error naming the setting. `FERRY_COVARIATES_DB=FERRY_DEV` writes to a separate
+  development database instead (the owner may drop it), so test runs never add rows to the
+  real tables.
 - **Running:** Python 3.9+ with one package, PyMySQL. In a checkout, use a virtual environment
   in the module folder (git-ignored): `python3 -m venv .venv && .venv/bin/pip install PyMySQL`.
   Then from `predictive_helpers/`: `../.venv/bin/python events_collect.py` (all collectors;
   exit code 1 if any failed) or `../.venv/bin/python events_bulletins.py` (one collector).
   NAS scheduling (every ~30 min) is still to be set up.
 
-### Open questions
+### Keeping traffic free (owner's requirement)
 
-- How the traffic score is defined, and which routes feed it.
+Traffic collection must **always** stay inside Google's free tier. Every change to traffic
+keeps all of these:
+- **Google Cloud per-day quota** on Compute Routes is the hard backstop (requests past it fail
+  for the rest of the day; it resets at midnight Pacific). Keep `DAILY_LIMIT` below it.
+- **Guards in code**, checked before any call (`events_traffic.skip_reason`, read-only): service
+  hours only (4:30 AM–1:30 AM Seattle time), at most one round per `INTERVAL`, at most
+  `DAILY_LIMIT` calls per Pacific day and `MONTHLY_LIMIT` per month, counted from the rows in
+  `traffic_scores` (each call writes one). The guards count per database, so `FERRY_DEV` runs
+  aren't counted against `FERRY_COVARIATES`; the Google quota counts both.
+- **Pro features only:** never tolls, two-wheeler or large-vehicle routing, or traffic on
+  polylines (Enterprise SKU: 1,000 free/month). A test checks the exact request shape.
+- **Phase 1 (now):** quota 32/day; `INTERVAL` 90 min, `DAILY_LIMIT` 28, `MONTHLY_LIMIT` 900:
+  free even if the calls were billed as Enterprise. **Phase 2:** once Billing → Reports shows
+  the calls as "Routes: Compute Routes Pro", raise the quota to 150/day and set `INTERVAL`
+  30 min, `DAILY_LIMIT` 90, `MONTHLY_LIMIT` 4,500 (Pro: 5,000 free/month).
+- **Before any change in call volume** (limits, interval, routes, request fields), re-check
+  Google's current pricing and SKU triggers, and keep 31 days × `DAILY_LIMIT` under the free cap.
+- Free usage appears to be counted across the whole billing account: keep other Google Maps
+  usage off it.
 
 ## Open work
 

@@ -344,7 +344,7 @@ class TrafficTest(unittest.TestCase):
         self.assertFalse(events_traffic.in_service_hours(pst(4, 29)))
 
     def test_collect_calls_and_inserts_when_every_guard_allows_it(self):
-        conn = TrafficConnection(last=DAY - datetime.timedelta(minutes=90), today=10, month=100)
+        conn = TrafficConnection(last=DAY - datetime.timedelta(minutes=30), today=10, month=100)
         calls = []
         self.assertEqual(events_traffic.collect(TRAFFIC_SETTINGS, conn, post=traffic_post(calls), now=DAY, log=lambda _: None), 2)
         self.assertEqual(len(calls), 2)
@@ -356,9 +356,9 @@ class TrafficTest(unittest.TestCase):
     def test_each_guard_stops_the_run_before_any_call(self):
         cases = [
             (dict(), DAY.replace(hour=11), "outside service hours"),   # 03:00 Seattle
-            (dict(last=DAY - datetime.timedelta(minutes=60)), DAY, "under 90 min ago"),
-            (dict(today=27), DAY, "daily limit (28 calls) reached"),
-            (dict(today=0, month=899), DAY, "monthly limit (900 calls) reached"),
+            (dict(last=DAY - datetime.timedelta(minutes=20)), DAY, "under 30 min ago"),
+            (dict(today=89), DAY, "daily limit (90 calls) reached"),
+            (dict(today=0, month=4499), DAY, "monthly limit (4500 calls) reached"),
         ]
         for guard, now, expected in cases:
             calls, lines = [], []
@@ -368,11 +368,15 @@ class TrafficTest(unittest.TestCase):
             self.assertIn(expected, lines[0])
             self.assertFalse(any(s.startswith("INSERT") for s in conn.statements))
 
-    def test_phase_1_limits_stay_free_even_if_billed_as_enterprise(self):
-        # 1,000 free Enterprise calls a month; the monthly guard and 31 full days both stay under it
-        self.assertLess(events_traffic.MONTHLY_LIMIT, 1000)
-        self.assertLessEqual(events_traffic.DAILY_LIMIT * 31, 1000)
-        self.assertLessEqual(events_traffic.DAILY_LIMIT, 32)   # below the Google Cloud quota
+    def test_the_limits_stay_inside_the_pro_free_tier(self):
+        # 5,000 free Pro calls a month; the monthly guard and 31 full days both stay under it
+        self.assertLess(events_traffic.MONTHLY_LIMIT, 5000)
+        self.assertLess(events_traffic.DAILY_LIMIT * 31, 5000)
+        self.assertLess(events_traffic.DAILY_LIMIT, 150)   # below the Google Cloud quota
+        # a full day of rounds fits under the daily limit, so collection isn't cut short
+        window_min = 21 * 60
+        rounds = window_min // int(events_traffic.INTERVAL.total_seconds() // 60)
+        self.assertLessEqual(rounds * 2, events_traffic.DAILY_LIMIT)
 
 
 EVENT_SETTINGS = dict(SETTINGS, ticketmaster_key="TM-KEY")

@@ -109,7 +109,7 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   raw rows, events (request, paging, errors, skipped without a key, 6-hour interval), weather (coordinates from WSDOT and its failures, current and backfill requests,
   Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
   (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
-  stopping the run before any call, phase 1 limits under the Enterprise free cap), table
+  stopping the run before any call, limits under the Pro free cap), table
   creation and inserts, the runner continuing past a failing collector, and an insert-only
   check of the collector code.
 - `delays.test.js`: delay tracking and the end-of-day / new-day flush, through
@@ -611,10 +611,11 @@ keeps all of these:
   aren't counted against `FERRY_COVARIATES`; the Google quota counts both.
 - **Pro features only:** never tolls, two-wheeler or large-vehicle routing, or traffic on
   polylines (Enterprise SKU: 1,000 free/month). A test checks the exact request shape.
-- **Phase 1 (now):** quota 32/day; `INTERVAL` 90 min, `DAILY_LIMIT` 28, `MONTHLY_LIMIT` 900:
-  free even if the calls were billed as Enterprise. **Phase 2:** once Billing → Reports shows
-  the calls as "Routes: Compute Routes Pro", raise the quota to 150/day and set `INTERVAL`
-  30 min, `DAILY_LIMIT` 90, `MONTHLY_LIMIT` 4,500 (Pro: 5,000 free/month).
+- **Phase 2 (now):** the owner verified in Billing → Reports that the calls bill as "Routes:
+  Compute Routes Pro" (2026-12-01). Quota 150/day (and 5/min); `INTERVAL` 30 min,
+  `DAILY_LIMIT` 90, `MONTHLY_LIMIT` 4,500 (Pro: 5,000 free/month). Expected use ≈ 84 calls/day,
+  ~2,600/month. Phase 1 (before Pro was confirmed) was quota 32/day, `INTERVAL` 90 min,
+  `DAILY_LIMIT` 28, `MONTHLY_LIMIT` 900: free even if billed as Enterprise.
 - **Before any change in call volume** (limits, interval, routes, request fields), re-check
   Google's current pricing and SKU triggers, and keep 31 days × `DAILY_LIMIT` under the free cap.
 - Free usage appears to be counted across the whole billing account: keep other Google Maps

@@ -50,14 +50,14 @@ ROUTES = {
     3: ((47.6230914, -122.5110112), (47.6248612, -122.5141353)),  # Bainbridge: passenger terminal → WA-305 & Winslow Way E
 }
 
-# Free-tier guards. Phase 1 (quota 32/day, free even if billed as Enterprise: 1,000/month):
-# 2 calls every 90 min over the 21-hour window = 28/day, at most 868 in a 31-day month.
-# Phase 2, once Billing shows "Compute Routes Pro" and the quota is raised: INTERVAL 30 min,
-# DAILY_LIMIT 90, MONTHLY_LIMIT 4,500 (Pro: 5,000 free/month).
-INTERVAL = datetime.timedelta(minutes=90)
+# Free-tier guards, phase 2 (owner verified the calls bill as Compute Routes Pro, 2026-12-01;
+# Google quota 150/day, 5/min). Pro: 5,000 free/month. 2 calls every 30 min over the 21-hour
+# window ≈ 84/day, ~2,600/month; the guards stop at 90/day (31 × 90 = 2,790) and 4,500/month.
+# Phase 1 was INTERVAL 90 min, DAILY_LIMIT 28, MONTHLY_LIMIT 900 (free even as Enterprise).
+INTERVAL = datetime.timedelta(minutes=30)
 INTERVAL_SLACK = datetime.timedelta(minutes=5)   # runner start times wobble a little
-DAILY_LIMIT = 28
-MONTHLY_LIMIT = 900
+DAILY_LIMIT = 90
+MONTHLY_LIMIT = 4500
 SERVICE_START = datetime.time(4, 30)   # Seattle time
 SERVICE_END = datetime.time(1, 30)     # next morning
 PACIFIC = ZoneInfo("America/Los_Angeles")

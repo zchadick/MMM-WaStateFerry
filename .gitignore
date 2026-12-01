@@ -8,6 +8,7 @@ CLAUDE.local.md
 !.env.example
 *.local.*
 config.env
+config.js
 *.pem
 *.key
 

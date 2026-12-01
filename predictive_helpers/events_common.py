@@ -45,7 +45,7 @@ def _optional(pattern, text):
 
 def read_settings(path=None):
     """The collectors' settings from config.js: API keys, route terminal IDs, and DB settings.
-    Keys only some collectors need (google, ticketmaster) are None when missing; those collectors fail clearly."""
+    Keys only some collectors need (google) are None when missing; those collectors fail clearly."""
     path = path or os.environ.get("FERRY_CONFIG", DEFAULT_CONFIG)
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -54,7 +54,6 @@ def read_settings(path=None):
     return {
         "wsdot_key": _find(r"\bwsdot\s*:\s*\"([^\"]*)\"", text, "apiKeys.wsdot"),
         "google_key": _optional(r"\bgoogle\s*:\s*\"([^\"]*)\"", text),
-        "ticketmaster_key": _optional(r"\bticketmaster\s*:\s*\"([^\"]*)\"", text),
         "departing_terminal_id": int(_find(r"\bdepartingTerminalID\s*:\s*(\d+)", text, "route.departingTerminalID")),
         "arriving_terminal_id": int(_find(r"\barrivingTerminalID\s*:\s*(\d+)", text, "route.arrivingTerminalID")),
         "db_host": _find(r"\bhost\s*:\s*\"([^\"]*)\"", db, "predictionDb.host"),

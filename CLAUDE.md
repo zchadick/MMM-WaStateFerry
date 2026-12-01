@@ -106,7 +106,7 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
 - `python/test_events.py` (Python, `unittest`; run `python3 -m unittest discover -s tests/python`
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
-  raw rows, events (request, paging, errors, skipped without a key, 6-hour interval), weather (coordinates from WSDOT and its failures, current and backfill requests,
+  raw rows, weather (coordinates from WSDOT and its failures, current and backfill requests,
   Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
   (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
   stopping the run before any call, limits under the Pro free cap), table
@@ -469,7 +469,6 @@ backfill), and it's checked against the code before merging.
 |---|---|---|---|---|
 | **Weather** at both terminals: hourly temperature, precipitation, cloud cover, WMO weather code | Good weather brings more riders at some times of year | **Open-Meteo** (by coordinates) | Free, no key, non-commercial use; ~10,000 calls/day allowed | Yes: archive back to 1940; the most recent days via the forecast API's past days |
 | **Traffic** leaving each terminal (Seattle and Bainbridge, outbound only: unloading is the main factor) | Slow traffic leaving a terminal slows unloading and loading, causing backups | **Google Routes API**: traffic-aware vs. normal travel time (WSDOT's API doesn't have the road traffic needed) | Traffic-aware requests bill as Routes **Pro**: 5,000 free/month, then $10 per 1,000. **Must stay free** (see "Keeping traffic free"). Billing account required. | No (no historical traffic) |
-| **Events** at **Lumen Field** and **T-Mobile Park** only (a short walk from Colman Dock) | Game and concert traffic delays sailings | **Ticketmaster Discovery API** (free key) for upcoming events | 5,000 calls/day | Later: past events from team schedules (MLB's free stats API for the Mariners; a small hand-entered table for others) |
 | **WSF bulletins** | WSF posts notices when there are problems | **The WSDOT API already used**: `schedule/rest/alerts` (active alerts: ID, type, affected routes, publish date, text) and `terminals/rest/terminalbulletins/{id}` | Free, same key | No (only active alerts are listed); poll ~every 15 min, dedupe by bulletin ID in processing |
 
 **Traffic is stored only as a score.** Google restricts caching or storing most Maps content
@@ -489,7 +488,7 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   inserts, each source on its own interval), plus a **nightly processing job** after service
   ends that turns the day's raw data into derived tables: one row per sailing (scheduled and
   actual departure, delay, vessel, cancelled), each sailing's fill curve, and the matching
-  weather, traffic, event, and bulletin features. These jobs need little CPU.
+  weather, traffic, and bulletin features. These jobs need little CPU.
 - **Raw data is kept; derived data goes in derived tables.** How derived data is written
   (inserted, versioned, or rebuilt) is still to be decided. Prefer doing processing as SQL
   inside MariaDB, including across databases (e.g. `INSERT INTO <derived db>.<table> SELECT
@@ -500,21 +499,21 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
 - **Settings come from `config.js`**, copied to the NAS like any other machine. Python reads it
   as plain text and pulls out the few values it needs (API keys, DB settings, route IDs) with
   simple regex written for this config, failing clearly if a value isn't found. New collector
-  settings (e.g. Google Maps and Ticketmaster keys) go in the sailings entry's `apiKeys`.
+  settings (e.g. the Google Maps key) go in the sailings entry's `apiKeys`.
 - **Order of work:** set up collection for all sources first; then backfill what can be
-  backfilled (weather, events) to the start of logging (Oct 20, 2026).
+  backfilled (weather) to the start of logging (Oct 20, 2026).
 
 ### Collection (covariates)
 
-- **Four signals are collected on a schedule:** bulletins, weather, traffic, and events.
-- **Every ~30 minutes**, all four, into the **`FERRY_COVARIATES`** database (same server as
+- **Three signals are collected on a schedule:** bulletins, weather, and traffic.
+- **Every ~30 minutes**, all three, into the **`FERRY_COVARIATES`** database (same server as
   `FERRY`). Insert-only, like `FERRY`: collectors never update or delete rows.
 - **Scripts** (Python, in `predictive_helpers/`), all prefixed `events_`:
   - `events_collect.py`: the runner, the only scheduled task on the NAS. Runs each collector in
     turn and logs a failure without stopping the others.
   - `events_common.py`: shared code (read `config.js`, connect to the DB, insert rows).
   - One collector per signal, each runnable on its own: `events_bulletins.py`,
-    `events_weather.py`, `events_traffic.py`, `events_events.py`.
+    `events_weather.py`, `events_traffic.py`.
 - **Bulletins** (`events_bulletins.py`): each run fetches `schedule/rest/alerts` (all routes'
   active alerts) and `terminals/rest/terminalbulletins/{id}` for both terminals on the route,
   and stores the **raw responses unchanged** (one row each: snapshot time, endpoint, terminal ID,
@@ -556,18 +555,8 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   row per call. Durations, geometry and raw responses are never stored. Calls happen only when
   the guards in "Keeping traffic free" allow; a skipped run logs why and writes nothing. Uses
   `apiKeys.google`; without it the collector fails clearly (the others still run).
-- **Events** (`events_events.py`): Ticketmaster Discovery API, upcoming events for the next 60
-  days within 1 mile of a point between Lumen Field and T-Mobile Park (covers both stadiums and
-  the Lumen Field Event Center), sorted by date, 200 per page, at most 5 pages. Raw responses
-  stored unchanged, one row per page: `FERRY_COVARIATES.event_snapshots(id, snapshot_utc, page,
-  http_status, body)`; an error response is stored and ends that run. Called at most once every
-  6 hours (counted from the last HTTP 200 snapshot). Filtering to the venues that matter,
-  deduplicating by event ID, and tracking changes happen in processing. Uses
-  `apiKeys.ticketmaster`; **until the owner adds a key, the collector is skipped** (logs why,
-  touches nothing). Past events (backfill) aren't built yet.
 - **Settings** (`events_common.read_settings`): from the MMM-WaStateFerry sailings entry in
-  `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `apiKeys.ticketmaster` (events
-  only), `route.departingTerminalID` / `arrivingTerminalID`, and
+  `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `route.departingTerminalID` / `arrivingTerminalID`, and
   `predictionDb.host` / `user` / `password` (optional `port`). Default path: the MagicMirror
   install the module sits in (`../../../config/config.js` from `predictive_helpers/`);
   `FERRY_CONFIG=/path/to/config.js` overrides it (e.g. on the NAS). A missing value stops the
@@ -633,7 +622,11 @@ keeps all of these:
     - **School calendars:** school breaks change ridership. No calendar feeds exist
       (Bainbridge Island SD, Seattle Public Schools): a small hand-maintained file from the
       districts' yearly calendars (OSPI also lists statewide breaks), updated yearly.
-
+    - **Events** at **Lumen Field** and **T-Mobile Park** (a short walk from Colman Dock): game
+      and concert traffic delays sailings. Sports schedules are well documented, so they're
+      looked up when the model runs, e.g. MLB's free Stats API (`statsapi.mlb.com`, no key) for
+      Mariners home games, and the teams' published schedules for Seahawks, Sounders and Reign.
+      A Ticketmaster collector was built and removed (2026-12-01): its key needs a company email.
 ## Rejected ideas
 
 Ideas that were considered and rejected, with the reason, so they aren't proposed again.

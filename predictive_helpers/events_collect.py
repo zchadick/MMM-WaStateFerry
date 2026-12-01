@@ -11,12 +11,11 @@ import sys
 import traceback
 
 import events_bulletins
-import events_events
 import events_traffic
 import events_weather
 import events_common as common
 
-COLLECTORS = [("bulletins", events_bulletins), ("weather", events_weather), ("traffic", events_traffic), ("events", events_events)]
+COLLECTORS = [("bulletins", events_bulletins), ("weather", events_weather), ("traffic", events_traffic)]
 
 
 def run(settings, conn, collectors=COLLECTORS, log=print):

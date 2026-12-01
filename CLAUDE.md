@@ -155,6 +155,43 @@ or CPU growth. Run it for at least 48 hours on the Pi with the change deployed
    memory, so their numbers overlap and don't add up to the total in use.
 4. Stop the logger: `pkill -f gpio-soak.log`.
 
+### Testing on the NAS
+
+For the prediction-data collection (see "Prediction data" → "Scheduling on the NAS"). Claude
+can't reach the NAS: the owner runs the **(owner)** steps over SSH or in DSM; **(Claude)** steps
+are read-only DB queries from the Mac. Commands run in the module folder unless noted.
+
+1. **Before scheduling**
+   1. (owner) `python3 --version` is 3.9+; `.venv/bin/python -c "import pymysql"` prints nothing.
+   2. (owner) `.venv/bin/python -m unittest discover -s tests/python`: all tests OK. This also
+      checks the wrapper's shell commands (`find -mmin`, `wc`, `mkdir` locks) on DSM.
+   3. (owner) Settings found, without showing values, from `predictive_helpers/`:
+      `../.venv/bin/python -c "import events_common as c; s=c.read_settings(); print(sorted(k for k, v in s.items() if v))"`
+      lists all 8 settings, including `google_key`.
+   4. (owner) Dry run into the development database, from `predictive_helpers/`:
+      `FERRY_COVARIATES_DB=FERRY_DEV bash nas_run.sh collect`, then `cat logs/collect.log`:
+      bulletins 3 rows, weather 2, traffic 2 (or "skipped (outside service hours)"). Makes 2 real
+      Google calls.
+   5. (Claude) Check the rows in `FERRY_DEV`.
+2. **As the scheduled task** (its user, paths and permissions differ from an SSH session)
+   1. (owner) Create the Task Scheduler task with `FERRY_COVARIATES_DB=FERRY_DEV` in front of the
+      command; press **Run** once; check the log.
+   2. (owner) Failure email: temporarily use `FERRY_CONFIG=/nonexistent bash …/nas_run.sh
+      collect`, press **Run**: exit code 1 and the email arrives. Put the real command back.
+3. **Go live:** (owner) remove `FERRY_COVARIATES_DB=FERRY_DEV`; schedule every 30 minutes,
+   00:00–23:30.
+4. **First day**
+   1. (Claude) Every half-hour has its rows: bulletins 3 per run, weather 2 per run, traffic
+      about 84 for the day and none between 1:30 and 4:30 AM.
+   2. (owner) `logs/collect.log` has no "FAILED" lines; no `collect.lock` folder left behind.
+   3. (owner) Google Cloud's Routes request count for the day matches the traffic rows; billing
+      shows $0 under Compute Routes Pro.
+5. **After a week**
+   1. (Claude) `events_weather.py gaps` for the week; no missing half-hours in bulletins or
+      traffic.
+   2. (owner) Log size reasonable; DSM Resource Monitor shows no lasting CPU or memory use from
+      the task; Google billing still $0.
+
 ## Data source
 
 WSDOT Traveler Information APIs, WSF section: https://wsdot.wa.gov/traffic/api/

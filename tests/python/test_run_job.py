@@ -1,4 +1,5 @@
-"""Tests for predictive_helpers/nas_run.sh, the NAS job wrapper, with a stand-in Python.
+"""Tests for predictive_helpers/run_job.sh, the job wrapper on the collection/database server,
+with a stand-in Python.
 
 Run from the module directory:  python3 -m unittest discover -s tests/python -v
 """
@@ -11,10 +12,10 @@ import tempfile
 import time
 import unittest
 
-SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "predictive_helpers", "nas_run.sh")
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "predictive_helpers", "run_job.sh")
 
 
-class NasRunTest(unittest.TestCase):
+class RunJobTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.logs = os.path.join(self.dir, "logs")

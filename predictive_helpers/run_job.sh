@@ -1,14 +1,15 @@
 #!/bin/bash
-# Runs one prediction-data job on the NAS, for DSM Task Scheduler (see CLAUDE.md "Prediction data").
+# Runs one prediction-data job on the collection/database server, for its scheduler (see CLAUDE.md
+# "Prediction data").
 #
-#   bash nas_run.sh collect    # the covariate collectors (scheduled every 30 min)
+#   bash run_job.sh collect    # the covariate collectors (scheduled every 30 min)
 #
 # - Uses the module's .venv Python if there is one, else python3 (PYTHON overrides both).
 # - Appends everything to logs/<job>.log next to this script; past 5 MB the log moves to
 #   <job>.log.1 (one old copy kept).
 # - Skips the run if the same job is still running (a lock directory), so slow runs never pile
 #   up; a lock older than 2 hours is treated as left over from a crash and taken over.
-# - Exits with the job's exit code, so Task Scheduler can email on failure.
+# - Exits with the job's exit code, so the scheduler can alert on failure.
 # Settings come from config.js as usual (FERRY_CONFIG overrides its path).
 
 set -u
@@ -16,7 +17,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 job="${1:-}"
 case "$job" in
   collect) script="events_collect.py" ;;
-  *) echo "usage: nas_run.sh collect" >&2; exit 2 ;;
+  *) echo "usage: run_job.sh collect" >&2; exit 2 ;;
 esac
 
 python="${PYTHON:-}"

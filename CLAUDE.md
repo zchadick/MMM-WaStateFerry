@@ -101,8 +101,8 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
 - `gpio.test.js`: GPIO settings, the helper supervisor (restarts, memory backstop, LED timing,
   stop), the Python helper against a stand-in gpiozero (skipped without python3), and
   node_helper's STATUS problems, REFRESH, buttons, and cooldown.
-- `python/test_nas_run.py` (Python): the NAS job wrapper with a stand-in Python: the script it
-  runs, logging, exit codes, the lock (skip, and take over a stale one), log rotation.
+- `python/test_run_job.py` (Python): the job wrapper on the collection/database server, with a
+  stand-in Python: the script it runs, logging, exit codes, the lock (skip, and take over a stale one), log rotation.
 - `python/test_events.py` (Python, `unittest`; run `python3 -m unittest discover -s tests/python`
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
@@ -155,29 +155,33 @@ or CPU growth. Run it for at least 48 hours on the Pi with the change deployed
    memory, so their numbers overlap and don't add up to the total in use.
 4. Stop the logger: `pkill -f gpio-soak.log`.
 
-### Testing on the NAS
+### Testing on the collection/database server
 
-For the prediction-data collection (see "Prediction data" → "Scheduling on the NAS"). Claude
-can't reach the NAS: the owner runs the **(owner)** steps over SSH or in DSM; **(Claude)** steps
-are read-only DB queries from the Mac. Commands run in the module folder unless noted.
+For the prediction-data collection (see "Prediction data" → "Scheduling on the collection/database
+server"). Claude can't reach the server: the owner runs the **(owner)** steps over SSH or in the
+server's admin interface; **(Claude)** steps are read-only DB queries from the Mac. Commands run
+in the module folder unless noted. Machine-specific commands are in CLAUDE.local.md.
 
 1. **Before scheduling**
    1. (owner) `python3 --version` is 3.9+; `.venv/bin/python -c "import pymysql"` prints nothing.
    2. (owner) `.venv/bin/python -m unittest discover -s tests/python`: all tests OK. This also
-      checks the wrapper's shell commands (`find -mmin`, `wc`, `mkdir` locks) on DSM.
+      checks the wrapper's shell commands (`find -mmin`, `wc`, `mkdir` locks) on the server. If
+      `/tmp` is mounted `noexec` (as on some servers), the wrapper tests fail with exit code
+      126 ("Permission denied"): set `TMPDIR` to a folder on a data volume for the test run.
    3. (owner) Settings found, without showing values, from `predictive_helpers/`:
       `../.venv/bin/python -c "import events_common as c; s=c.read_settings(); print(sorted(k for k, v in s.items() if v))"`
       lists all 8 settings, including `google_key`.
    4. (owner) Dry run into the development database, from `predictive_helpers/`:
-      `FERRY_COVARIATES_DB=FERRY_DEV bash nas_run.sh collect`, then `cat logs/collect.log`:
+      `FERRY_COVARIATES_DB=FERRY_DEV bash run_job.sh collect`, then `cat logs/collect.log`:
       bulletins 3 rows, weather 2, traffic 2 (or "skipped (outside service hours)"). Makes 2 real
       Google calls.
    5. (Claude) Check the rows in `FERRY_DEV`.
 2. **As the scheduled task** (its user, paths and permissions differ from an SSH session)
-   1. (owner) Create the Task Scheduler task with `FERRY_COVARIATES_DB=FERRY_DEV` in front of the
-      command; press **Run** once; check the log.
-   2. (owner) Failure email: temporarily use `FERRY_CONFIG=/nonexistent bash …/nas_run.sh
-      collect`, press **Run**: exit code 1 and the email arrives. Put the real command back.
+   1. (owner) Create the scheduled task with `FERRY_COVARIATES_DB=FERRY_DEV` in front of the
+      command; run it once by hand; check the log.
+   2. (owner) Failure alert: temporarily use `FERRY_CONFIG=/nonexistent bash …/run_job.sh
+      collect` and run it: exit code 1, logged as "collection not started", and the alert (e.g.
+      email) arrives. Put the real command back.
 3. **Go live:** (owner) remove `FERRY_COVARIATES_DB=FERRY_DEV`; schedule every 30 minutes,
    00:00–23:30.
 4. **First day**
@@ -189,8 +193,8 @@ are read-only DB queries from the Mac. Commands run in the module folder unless 
 5. **After a week**
    1. (Claude) `events_weather.py gaps` for the week; no missing half-hours in bulletins or
       traffic.
-   2. (owner) Log size reasonable; DSM Resource Monitor shows no lasting CPU or memory use from
-      the task; Google billing still $0.
+   2. (owner) Log size reasonable; the server's resource monitor shows no lasting CPU or memory
+      use from the task; Google billing still $0.
 
 ## Data source
 
@@ -517,11 +521,11 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
 
 ### Architecture
 
-- **Runs on the NAS that hosts the DB, not the Pi.** The module on the Pi keeps logging only
-  the WSF feeds it fetches for the display.
+- **Runs on the collection/database server** (the machine that hosts the DB), not the Pi. The
+  module on the Pi keeps logging only the WSF feeds it fetches for the display.
 - **Code lives in this repo, in `predictive_helpers/`**, in Python wherever it doesn't run on
-  the Pi. The NAS runs it from its own clone of the repo.
-- **Scheduled jobs on the NAS** (DSM Task Scheduler or Docker): collectors (API calls and
+  the Pi. The server runs it from its own clone of the repo.
+- **Scheduled jobs on the server** (its scheduler, e.g. cron, or a container): collectors (API calls and
   inserts, each source on its own interval), plus a **nightly processing job** after service
   ends that turns the day's raw data into derived tables: one row per sailing (scheduled and
   actual departure, delay, vessel, cancelled), each sailing's fill curve, and the matching
@@ -533,7 +537,7 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   JSON), so data never leaves the DB server. The never-delete rule applies to `FERRY`. The DB
   user can create and write further databases on the same server (as `FERRY_COVARIATES`
   shows), so derived tables can live in a database of their own.
-- **Settings come from `config.js`**, copied to the NAS like any other machine. Python reads it
+- **Settings come from `config.js`**, copied to the server like any other machine. Python reads it
   as plain text and pulls out the few values it needs (API keys, DB settings, route IDs) with
   simple regex written for this config, failing clearly if a value isn't found. New collector
   settings (e.g. the Google Maps key) go in the sailings entry's `apiKeys`.
@@ -546,7 +550,7 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
 - **Every ~30 minutes**, all three, into the **`FERRY_COVARIATES`** database (same server as
   `FERRY`). Insert-only, like `FERRY`: collectors never update or delete rows.
 - **Scripts** (Python, in `predictive_helpers/`), all prefixed `events_`:
-  - `events_collect.py`: the runner, the only scheduled task on the NAS. Runs each collector in
+  - `events_collect.py`: the runner, the only scheduled task on the server. Runs each collector in
     turn and logs a failure without stopping the others.
   - `events_common.py`: shared code (read `config.js`, connect to the DB, insert rows).
   - One collector per signal, each runnable on its own: `events_bulletins.py`,
@@ -596,7 +600,7 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `route.departingTerminalID` / `arrivingTerminalID`, and
   `predictionDb.host` / `user` / `password` (optional `port`). Default path: the MagicMirror
   install the module sits in (`../../../config/config.js` from `predictive_helpers/`);
-  `FERRY_CONFIG=/path/to/config.js` overrides it (e.g. on the NAS). A missing value stops the
+  `FERRY_CONFIG=/path/to/config.js` overrides it (e.g. on the server). A missing value stops the
   run with an error naming the setting. `FERRY_COVARIATES_DB=FERRY_DEV` writes to a separate
   development database instead (the owner may drop it), so test runs never add rows to the
   real tables.
@@ -604,25 +608,28 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   in the module folder (git-ignored): `python3 -m venv .venv && .venv/bin/pip install PyMySQL`.
   Then from `predictive_helpers/`: `../.venv/bin/python events_collect.py` (all collectors;
   exit code 1 if any failed) or `../.venv/bin/python events_bulletins.py` (one collector).
-- **Scheduling on the NAS** (`predictive_helpers/nas_run.sh`, for DSM Task Scheduler; set up by
-  the owner, not yet done): `bash nas_run.sh collect` runs the collectors. (The nightly
-  processing job is on the `nightly-processing` branch, to be picked up once collection runs on
-  the NAS; it adds a `process` job here.) It uses the module's `.venv` Python if
+- **Scheduling on the collection/database server** (`predictive_helpers/run_job.sh`; set up by
+  the owner, running since 2026-12-01): `bash run_job.sh collect` runs the collectors. (The
+  nightly processing job is on the `nightly-processing` branch, to be picked up now that
+  collection runs on the server; it adds a `process` job here.) It uses the module's `.venv` Python if
   present, else `python3` (`PYTHON` overrides); appends all output to
   `predictive_helpers/logs/<job>.log` (git-ignored; past 5 MB moved to `<job>.log.1`;
   `FERRY_LOG_DIR` overrides the folder); skips a run while the same job is still running (a
   lock directory, taken over after 2 hours); and exits with the job's exit code. Tested in
-  `tests/python/test_nas_run.py` with a stand-in Python. Setup steps:
-  1. Clone the repo on the NAS, check out the branch, and copy `config.js` there; set
-     `FERRY_CONFIG` in the task if it isn't at `../../../config/config.js`.
-  2. Check `python3 --version` over SSH. The code needs **3.9+** (`zoneinfo`); if DSM's Python
-     is older, install a newer Python package or run in Docker. Then
-     `python3 -m venv .venv && .venv/bin/pip install PyMySQL` in the module folder.
-  3. Control Panel → Task Scheduler → Create → Scheduled Task → User-defined script, as the
-     user that owns the clone (not root): **collect** daily, every 30 minutes from 00:00 to
-     23:30, `bash /volume1/<path>/MMM-WaStateFerry/predictive_helpers/nas_run.sh collect`.
-     Turn on "Send run details by email … only when the script
-     terminates abnormally".
+  `tests/python/test_run_job.py` with a stand-in Python. Setup steps (generic; the exact steps
+  for this setup's server are in CLAUDE.local.md):
+  1. Clone the repo on the server (`<base>/MagicMirror/modules/MMM-WaStateFerry`, so `config.js`
+     is found at `<base>/MagicMirror/config/config.js`), check out the branch, and copy
+     `config.js` there; or set `FERRY_CONFIG` in the task. If the server can't resolve the
+     database host name in `config.js` (e.g. a `.local` mDNS name) and the database runs on the
+     same machine, use `127.0.0.1` in the server's copy, and redo that after copying it again.
+  2. The code needs **Python 3.9+** (`zoneinfo`). If the system `python3` is older, install a
+     newer Python (or use a container) and create the venv with it:
+     `/path/to/python3.9 -m venv .venv && .venv/bin/pip install PyMySQL` in the module folder.
+     `run_job.sh` uses `.venv`, so the task runs on that Python.
+  3. Schedule `bash <base>/MagicMirror/modules/MMM-WaStateFerry/predictive_helpers/run_job.sh
+     collect` every 30 minutes around the clock, as the user that owns the clone (not root),
+     with an alert (e.g. email) when it exits with a non-zero code.
 
 ### Keeping traffic free (owner's requirement)
 

@@ -1,4 +1,5 @@
-"""Runner for the covariate collectors: the one task scheduled on the NAS, every ~30 minutes.
+"""Runner for the covariate collectors: the one task scheduled on the collection/database
+server, every ~30 minutes.
 
 Runs each collector in turn with one shared DB connection. A collector that fails is logged
 and the others still run; the exit code is 1 if any failed (so the scheduler can flag it).

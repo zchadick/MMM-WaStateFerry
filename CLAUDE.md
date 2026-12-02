@@ -13,7 +13,9 @@ The repo is public. Machine-specific notes live in a git-ignored `CLAUDE.local.m
 - **Never delete or overwrite data in a configured prediction database.** Only read and
   insert. No `DELETE`, `DROP`, `TRUNCATE`, `UPDATE`/`REPLACE` of existing rows, or
   destructive `ALTER TABLE`, in code, scripts, tests, or migrations. (Tests may use
-  `TEMPORARY` tables, which MariaDB discards on its own.)
+  `TEMPORARY` tables, which MariaDB discards on its own.) Exception: the run log
+  (`FERRY_RUNLOG`, not prediction data) updates its own runs and deletes its old rows; see
+  "Run log".
 - **No refactoring, drive-by cleanups, reformatting, or renames.** Change only what the
   task requires, so each pull request stays small and easy to review and merge.
 - **Periodically evaluate the architecture.** When a new feature would be better served
@@ -112,6 +114,11 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   stopping the run before any call, limits under the Pro free cap), table
   creation and inserts, the runner continuing past a failing collector, and an insert-only
   check of the collector code.
+- `python/test_runlog.py` (Python, `unittest`, same command): the run log with a stand-in
+  connection: the guard refusing statements outside the run-log database, table creation,
+  message size limits, the 14-day cleanup, a run-log failure never stopping collection, the
+  request notes from the HTTP helpers (no query string, so no API key; the no-response reason;
+  HTTP errors), and what the runner records per request and per collector.
 - `delays.test.js`: delay tracking and the end-of-day / new-day flush, through
   `buildSailings` directly (pure; no stand-ins needed).
 - `refresh.test.js`: pre-departure refreshes, DB rows per refresh (and the daily timetable row),
@@ -188,6 +195,7 @@ in the module folder unless noted. Machine-specific commands are in CLAUDE.local
    1. (Claude) Every half-hour has its rows: bulletins 3 per run, weather 2 per run, traffic
       about 84 for the day and none between 1:30 and 4:30 AM.
    2. (owner) `logs/collect.log` has no "FAILED" lines; no `collect.lock` folder left behind.
+      (Claude) `FERRY_RUNLOG`: every run "ok", and no `error` messages.
    3. (owner) Google Cloud's Routes request count for the day matches the traffic rows; billing
       shows $0 under Compute Routes Pro.
 5. **After a week**
@@ -552,7 +560,10 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
 - **Scripts** (Python, in `predictive_helpers/`), all prefixed `events_`:
   - `events_collect.py`: the runner, the only scheduled task on the server. Runs each collector in
     turn and logs a failure without stopping the others.
-  - `events_common.py`: shared code (read `config.js`, connect to the DB, insert rows).
+  - `events_common.py`: shared code (read `config.js`, connect to the DB, insert rows, HTTP
+    requests).
+  - `runlog.py`: the run log (see "Run log"); not a collector, so the insert-only check
+    doesn't cover it.
   - One collector per signal, each runnable on its own: `events_bulletins.py`,
     `events_weather.py`, `events_traffic.py`.
 - **Bulletins** (`events_bulletins.py`): each run fetches `schedule/rest/alerts` (all routes'
@@ -630,6 +641,35 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   3. Schedule `bash <base>/MagicMirror/modules/MMM-WaStateFerry/predictive_helpers/run_job.sh
      collect` every 30 minutes around the clock, as the user that owns the clone (not root),
      with an alert (e.g. email) when it exits with a non-zero code.
+
+### Run log
+
+What each scheduled run did and why anything failed, in its own database, **`FERRY_RUNLOG`**
+(same server), so problems can be read with a query instead of from the server's log file.
+`predictive_helpers/runlog.py`, used by `events_collect.py`.
+- **Tables** (created on first use): `runs(id, job, host, started_utc, finished_utc, result
+  ("running" | "ok" | "failed"), exit_code)`, one row per run; `messages(id, run_id,
+  logged_utc, collector, level ("info" | "warning" | "error"), message, detail)`, one row per
+  event. Times are UTC.
+- **What's recorded:** every HTTP request each collector makes (`GET`/`POST`, host and path,
+  HTTP status and seconds taken; never the query string, which holds the WSDOT key): `info`
+  for a response, `warning` for an HTTP error status, `error` with the reason (e.g.
+  `TimeoutError: timed out`) when no response came. Then each collector's result: `info`, or
+  `warning` when some of its requests failed ("2 row(s) written; 2 of 3 request(s) failed"),
+  or `error` with the traceback in `detail` when it failed. A run still "running" with no
+  finish time stopped partway.
+- **Short-lived:** every run deletes rows older than 14 days (`RETENTION_DAYS`). This is the
+  only code allowed to update or delete: `runlog.write` refuses any statement that targets
+  another database, or a database whose name doesn't contain `RUNLOG`.
+- **Never stops collection:** if the run log can't be written, one line in the log file says
+  so and the run continues without it. The log file still gets every result, plus a line for
+  each request with no response.
+- `FERRY_RUNLOG_DB` overrides the name for development runs (e.g. `FERRY_RUNLOG_DEV`);
+  `FERRY_COVARIATES_DB` doesn't change it, so dev collection runs are logged in the real run
+  log (their `host` shows where they ran).
+- Example, the last day's problems:
+  `SELECT logged_utc, collector, level, message FROM FERRY_RUNLOG.messages WHERE level <> 'info'
+  AND logged_utc > UTC_TIMESTAMP() - INTERVAL 1 DAY ORDER BY id;`
 
 ### Keeping traffic free (owner's requirement)
 

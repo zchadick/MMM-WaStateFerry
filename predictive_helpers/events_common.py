@@ -15,13 +15,19 @@ import datetime
 import json
 import os
 import re
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DATABASE = os.environ.get("FERRY_COVARIATES_DB", "FERRY_COVARIATES")
 WSDOT_API = "https://www.wsdot.wa.gov/ferries/api"
 HTTP_TIMEOUT_S = 30
 CONNECT_TIMEOUT_S = 10
+
+# The runner sets a list here while a collector runs; every HTTP request then adds a summary
+# (method, host and path without the query string, so no API key, status, seconds, error).
+request_log = None
 
 # config.js next to this module in a MagicMirror install (modules/MMM-WaStateFerry/predictive_helpers/..)
 DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "config", "config.js")
@@ -66,26 +72,35 @@ def read_settings(path=None):
 def fetch(url):
     """GET a URL. Returns (http_status, body_text); (None, None) if no response arrived."""
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
-            return response.status, response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as error:  # an HTTP error still has a status and a body worth keeping
-        return error.code, error.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError):
-        return None, None
+    return _send("GET", url, request)
 
 
 def post_json(url, payload, headers):
     """POST a JSON body. Returns (http_status, body_text); (None, None) if no response arrived."""
     request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST",
                                      headers={"Content-Type": "application/json", **headers})
+    return _send("POST", url, request)
+
+
+def _send(method, url, request, urlopen=None):
+    """Send a request; (http_status, body_text), or (None, None) if no response arrived.
+    Notes the request in request_log when the runner has set one."""
+    urlopen = urlopen or urllib.request.urlopen
+    started = time.monotonic()
+    status, body, error = None, None, None
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
-            return response.status, response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as error:
-        return error.code, error.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError):
-        return None, None
+        with urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            status, body = response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as http_error:  # an HTTP error still has a status and a body worth keeping
+        status, body = http_error.code, http_error.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as failure:
+        reason = getattr(failure, "reason", None) or failure
+        error = f"{type(reason).__name__}: {reason}"
+    if request_log is not None:
+        parts = urllib.parse.urlsplit(url)
+        request_log.append({"method": method, "where": parts.netloc + parts.path, "status": status,
+                            "seconds": round(time.monotonic() - started, 2), "error": error})
+    return status, body
 
 
 def utc_now():

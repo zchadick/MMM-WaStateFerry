@@ -101,6 +101,17 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
 - `gpio.test.js`: GPIO settings, the helper supervisor (restarts, memory backstop, LED timing,
   stop), the Python helper against a stand-in gpiozero (skipped without python3), and
   node_helper's STATUS problems, REFRESH, buttons, and cooldown.
+- `python/test_run_job.py` (Python): the job wrapper on the collection/database server, with a
+  stand-in Python: the script it runs, logging, exit codes, the lock (skip, and take over a stale one), log rotation.
+- `python/test_events.py` (Python, `unittest`; run `python3 -m unittest discover -s tests/python`
+  from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
+  API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
+  raw rows, weather (coordinates from WSDOT and its failures, current and backfill requests,
+  Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
+  (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
+  stopping the run before any call, limits under the Pro free cap), table
+  creation and inserts, the runner continuing past a failing collector, and an insert-only
+  check of the collector code.
 - `delays.test.js`: delay tracking and the end-of-day / new-day flush, through
   `buildSailings` directly (pure; no stand-ins needed).
 - `refresh.test.js`: pre-departure refreshes, DB rows per refresh (and the daily timetable row),
@@ -144,6 +155,47 @@ or CPU growth. Run it for at least 48 hours on the Pi with the change deployed
    memory, so their numbers overlap and don't add up to the total in use.
 4. Stop the logger: `pkill -f gpio-soak.log`.
 
+### Testing on the collection/database server
+
+For the prediction-data collection (see "Prediction data" → "Scheduling on the collection/database
+server"). Claude can't reach the server: the owner runs the **(owner)** steps over SSH or in the
+server's admin interface; **(Claude)** steps are read-only DB queries from the Mac. Commands run
+in the module folder unless noted. Machine-specific commands are in CLAUDE.local.md.
+
+1. **Before scheduling**
+   1. (owner) `python3 --version` is 3.9+; `.venv/bin/python -c "import pymysql"` prints nothing.
+   2. (owner) `.venv/bin/python -m unittest discover -s tests/python`: all tests OK. This also
+      checks the wrapper's shell commands (`find -mmin`, `wc`, `mkdir` locks) on the server. If
+      `/tmp` is mounted `noexec` (as on some servers), the wrapper tests fail with exit code
+      126 ("Permission denied"): set `TMPDIR` to a folder on a data volume for the test run.
+   3. (owner) Settings found, without showing values, from `predictive_helpers/`:
+      `../.venv/bin/python -c "import events_common as c; s=c.read_settings(); print(sorted(k for k, v in s.items() if v))"`
+      lists all 8 settings, including `google_key`.
+   4. (owner) Dry run into the development database, from `predictive_helpers/`:
+      `FERRY_COVARIATES_DB=FERRY_DEV bash run_job.sh collect`, then `cat logs/collect.log`:
+      bulletins 3 rows, weather 2, traffic 2 (or "skipped (outside service hours)"). Makes 2 real
+      Google calls.
+   5. (Claude) Check the rows in `FERRY_DEV`.
+2. **As the scheduled task** (its user, paths and permissions differ from an SSH session)
+   1. (owner) Create the scheduled task with `FERRY_COVARIATES_DB=FERRY_DEV` in front of the
+      command; run it once by hand; check the log.
+   2. (owner) Failure alert: temporarily use `FERRY_CONFIG=/nonexistent bash …/run_job.sh
+      collect` and run it: exit code 1, logged as "collection not started", and the alert (e.g.
+      email) arrives. Put the real command back.
+3. **Go live:** (owner) remove `FERRY_COVARIATES_DB=FERRY_DEV`; schedule every 30 minutes,
+   00:00–23:30.
+4. **First day**
+   1. (Claude) Every half-hour has its rows: bulletins 3 per run, weather 2 per run, traffic
+      about 84 for the day and none between 1:30 and 4:30 AM.
+   2. (owner) `logs/collect.log` has no "FAILED" lines; no `collect.lock` folder left behind.
+   3. (owner) Google Cloud's Routes request count for the day matches the traffic rows; billing
+      shows $0 under Compute Routes Pro.
+5. **After a week**
+   1. (Claude) `events_weather.py gaps` for the week; no missing half-hours in bulletins or
+      traffic.
+   2. (owner) Log size reasonable; the server's resource monitor shows no lasting CPU or memory
+      use from the task; Google billing still $0.
+
 ## Data source
 
 WSDOT Traveler Information APIs, WSF section: https://wsdot.wa.gov/traffic/api/
@@ -183,6 +235,14 @@ Notes on `terminalsailingspace`:
 - Pick the `SpaceForArrivalTerminals[]` entry whose `TerminalID` (or `ArrivalTerminalIDs`)
   matches the arriving terminal; use `DriveUpSpaceCount` and `MaxSpaceCount`. `IsCancelled`
   is one of two cancellation sources (see notes on cancellations above).
+- While two sailings are both in the feed, the later one's count doesn't drop until the earlier
+  one is full (41 days of logged data: 1 exception, by 2 cars). Once a sailing leaves the feed
+  (~its scheduled time), the next sailing starts filling right away, full or not (91% within
+  15 min, even with >20 spaces left on the earlier one). So when an earlier sailing has left the
+  feed, the next one filling says nothing about whether it was full. Whether WSF still loads a
+  late boat after it leaves the feed isn't in the data.
+- Counts are often still falling fast (15–40 per snapshot) when a sailing drops off, so the
+  last count seen is usually higher than what the boat actually sailed with.
 - Matched to scheduled sailings on departure time only (WSF sometimes swaps vessels).
 
 Reference only (not used by the module): `/terminals/rest/terminalbasics` (terminal ID →
@@ -255,7 +315,10 @@ calls after a restart.
 - **Departed:** the boat actually left. A boat still at the dock for its sailing stays
   upcoming even if late. With no real data (e.g. after a restart), the estimate decides.
 - **Spaces after departure:** the last count seen before the sailing dropped off the space
-  feed (i.e. before its scheduled time).
+  feed (i.e. before its scheduled time). The same last-seen count is shown for a **late sailing
+  still at the dock** once it leaves the feed. It freezes while the next sailing's live count
+  keeps dropping, so a late boat can show more open spaces than the boat after it. Known
+  behavior, accepted (no display change).
 - **Cancellations**, from two sources:
   - The space feed's `IsCancelled`, remembered once seen.
   - **Removed sailings:** a sailing in today's timetable but missing from `scheduletoday` is
@@ -432,11 +495,182 @@ description and wiring in README.md). Each part runs only if its setting is pres
   pins only on the Pi: check by hand, and soak-test changes for at least 48 hours with the
   helper's memory and CPU sampled (it should stay flat, about 20 MB; see "Soak test on the Pi").
 
+## Prediction data (collection built; not yet scheduled)
+
+Goal: collect and preprocess everything needed to predict sailing **delays** and how fast
+sailings **fill**. Modeling itself is a separate, later step, run ad hoc on more powerful
+machines. **Built for this one setup:** it doesn't need to be general or work for other users;
+anyone else can adapt the code. **Keep this section complete:** every change to the prediction
+work updates it in the same pull request (jobs, tables, sources, schedule, how to run and
+backfill), and it's checked against the code before merging.
+
+### Data to collect (beyond the WSF feeds the module already logs)
+
+| Data | Why | Source | Limits / cost | Backfill |
+|---|---|---|---|---|
+| **Weather** at both terminals: hourly temperature, precipitation, cloud cover, WMO weather code | Good weather brings more riders at some times of year | **Open-Meteo** (by coordinates) | Free, no key, non-commercial use; ~10,000 calls/day allowed | Yes: archive back to 1940; the most recent days via the forecast API's past days |
+| **Traffic** leaving each terminal (Seattle and Bainbridge, outbound only: unloading is the main factor) | Slow traffic leaving a terminal slows unloading and loading, causing backups | **Google Routes API**: traffic-aware vs. normal travel time (WSDOT's API doesn't have the road traffic needed) | Traffic-aware requests bill as Routes **Pro**: 5,000 free/month, then $10 per 1,000. **Must stay free** (see "Keeping traffic free"). Billing account required. | No (no historical traffic) |
+| **WSF bulletins** | WSF posts notices when there are problems | **The WSDOT API already used**: `schedule/rest/alerts` (active alerts: ID, type, affected routes, publish date, text) and `terminals/rest/terminalbulletins/{id}` | Free, same key | No (only active alerts are listed); poll ~every 15 min, dedupe by bulletin ID in processing |
+
+**Traffic is stored only as a score.** Google restricts caching or storing most Maps content
+(lat/lng at most 30 days; stored travel times are a grey area). So raw traffic data isn't kept
+beyond what processing needs: only a derived **score of general traffic conditions** leaving
+each terminal is stored, never detailed data for specific routes or road segments.
+Because nothing in `FERRY` can be deleted, raw traffic responses are **never written to
+`FERRY`**: the collector computes the score in memory and writes only the score.
+
+### Architecture
+
+- **Runs on the collection/database server** (the machine that hosts the DB), not the Pi. The
+  module on the Pi keeps logging only the WSF feeds it fetches for the display.
+- **Code lives in this repo, in `predictive_helpers/`**, in Python wherever it doesn't run on
+  the Pi. The server runs it from its own clone of the repo.
+- **Scheduled jobs on the server** (its scheduler, e.g. cron, or a container): collectors (API calls and
+  inserts, each source on its own interval), plus a **nightly processing job** after service
+  ends that turns the day's raw data into derived tables: one row per sailing (scheduled and
+  actual departure, delay, vessel, cancelled), each sailing's fill curve, and the matching
+  weather, traffic, and bulletin features. These jobs need little CPU.
+- **Raw data is kept; derived data goes in derived tables.** How derived data is written
+  (inserted, versioned, or rebuilt) is still to be decided. Prefer doing processing as SQL
+  inside MariaDB, including across databases (e.g. `INSERT INTO <derived db>.<table> SELECT
+  ... FROM FERRY.api_snapshots ...`; MariaDB 10.11's `JSON_TABLE` can unpack the raw WSF
+  JSON), so data never leaves the DB server. The never-delete rule applies to `FERRY`. The DB
+  user can create and write further databases on the same server (as `FERRY_COVARIATES`
+  shows), so derived tables can live in a database of their own.
+- **Settings come from `config.js`**, copied to the server like any other machine. Python reads it
+  as plain text and pulls out the few values it needs (API keys, DB settings, route IDs) with
+  simple regex written for this config, failing clearly if a value isn't found. New collector
+  settings (e.g. the Google Maps key) go in the sailings entry's `apiKeys`.
+- **Order of work:** set up collection for all sources first; then backfill what can be
+  backfilled (weather) to the start of logging (Oct 20, 2026).
+
+### Collection (covariates)
+
+- **Three signals are collected on a schedule:** bulletins, weather, and traffic.
+- **Every ~30 minutes**, all three, into the **`FERRY_COVARIATES`** database (same server as
+  `FERRY`). Insert-only, like `FERRY`: collectors never update or delete rows.
+- **Scripts** (Python, in `predictive_helpers/`), all prefixed `events_`:
+  - `events_collect.py`: the runner, the only scheduled task on the server. Runs each collector in
+    turn and logs a failure without stopping the others.
+  - `events_common.py`: shared code (read `config.js`, connect to the DB, insert rows).
+  - One collector per signal, each runnable on its own: `events_bulletins.py`,
+    `events_weather.py`, `events_traffic.py`.
+- **Bulletins** (`events_bulletins.py`): each run fetches `schedule/rest/alerts` (all routes'
+  active alerts) and `terminals/rest/terminalbulletins/{id}` for both terminals on the route,
+  and stores the **raw responses unchanged** (one row each: snapshot time, endpoint, terminal ID,
+  HTTP status, raw JSON). Alerts for **all routes** are kept; filtering to the route, working
+  out when each bulletin appeared and disappeared, deduplicating by bulletin ID, and tagging
+  happen in processing. Table `FERRY_COVARIATES.bulletin_snapshots(id, snapshot_utc
+  DATETIME(3) UTC, endpoint ("alerts" | "terminalbulletins"), terminal_id (NULL for alerts),
+  http_status, body LONGTEXT)`; HTTP errors are stored too, and a request with no response
+  stores NULL status and body. Each run writes 3 rows with the same `snapshot_utc`.
+- **Weather** (`events_weather.py`): each run gets both terminals' coordinates from WSDOT's
+  `terminals/rest/terminallocations` (so weather collection fails while WSDOT is down; backfill
+  fills the gap), then Open-Meteo's **current** weather at each terminal: temperature,
+  apparent temperature, precipitation, rain, showers, snowfall, weather code, cloud cover,
+  humidity, visibility, is-day, wind speed, gusts, and direction; metric units (°C, mm, km/h,
+  m). Open-Meteo's values are model data (updated every 15 min for those coordinates), not
+  station readings. Table `FERRY_COVARIATES.weather_snapshots(id, snapshot_utc, source
+  ("current" | "backfill"), terminal_id, latitude, longitude, range_start, range_end (Seattle
+  dates, backfill only), http_status, body)`: one raw row per terminal per run.
+  - **Backfill:** `events_weather.py backfill START END` (Seattle dates, inclusive) stores
+    hourly weather for that range from Open-Meteo's **historical forecast** API (same models as
+    "current", 2022 to today; UTC times; the request covers the UTC dates spanning the Seattle
+    dates), one raw row per terminal (`source` "backfill"). Backfilling again adds rows;
+    processing keeps the latest per hour.
+  - **Gaps:** `events_weather.py gaps START END` lists, per terminal, the half-hours (Seattle
+    time) with no successful current snapshot, up to now. Read-only.
+- **One table per signal** in `FERRY_COVARIATES`, created by its collector on first run
+  (`CREATE DATABASE/TABLE IF NOT EXISTS`). Only the owner deletes data there; collectors and
+  any code Claude writes are insert-only (a test checks the collector code for delete, drop,
+  truncate, update, replace, or alter statements).
+- **Traffic** (`events_traffic.py`): one Google Routes `computeRoutes` call per terminal for a
+  fixed **outbound** route, the first stretch cars drive when unloading (end points set by the
+  owner in Google Maps, as coordinates in `ROUTES`): **Seattle** (terminal 7) Alaskan Wy &
+  Marion St → S King St & Alaskan Way S; **Bainbridge** (terminal 3) the passenger terminal →
+  WA-305 & Winslow Way E. The request asks only for `routes.duration,routes.staticDuration`
+  (field mask), driving, `TRAFFIC_AWARE`, no departure time. **Score** = traffic-aware ÷
+  no-traffic duration (1.0 = free-flowing), rounded to 3 decimals. Table
+  `FERRY_COVARIATES.traffic_scores(id, snapshot_utc, terminal_id, direction ("out"), ratio
+  (NULL on failure), http_status (NULL if no response), error (short message on failure))`: one
+  row per call. Durations, geometry and raw responses are never stored. Calls happen only when
+  the guards in "Keeping traffic free" allow; a skipped run logs why and writes nothing. Uses
+  `apiKeys.google`; without it the collector fails clearly (the others still run).
+- **Settings** (`events_common.read_settings`): from the MMM-WaStateFerry sailings entry in
+  `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `route.departingTerminalID` / `arrivingTerminalID`, and
+  `predictionDb.host` / `user` / `password` (optional `port`). Default path: the MagicMirror
+  install the module sits in (`../../../config/config.js` from `predictive_helpers/`);
+  `FERRY_CONFIG=/path/to/config.js` overrides it (e.g. on the server). A missing value stops the
+  run with an error naming the setting. `FERRY_COVARIATES_DB=FERRY_DEV` writes to a separate
+  development database instead (the owner may drop it), so test runs never add rows to the
+  real tables.
+- **Running:** Python 3.9+ with one package, PyMySQL. In a checkout, use a virtual environment
+  in the module folder (git-ignored): `python3 -m venv .venv && .venv/bin/pip install PyMySQL`.
+  Then from `predictive_helpers/`: `../.venv/bin/python events_collect.py` (all collectors;
+  exit code 1 if any failed) or `../.venv/bin/python events_bulletins.py` (one collector).
+- **Scheduling on the collection/database server** (`predictive_helpers/run_job.sh`; set up by
+  the owner, running since 2026-12-01): `bash run_job.sh collect` runs the collectors. (The
+  nightly processing job is on the `nightly-processing` branch, to be picked up now that
+  collection runs on the server; it adds a `process` job here.) It uses the module's `.venv` Python if
+  present, else `python3` (`PYTHON` overrides); appends all output to
+  `predictive_helpers/logs/<job>.log` (git-ignored; past 5 MB moved to `<job>.log.1`;
+  `FERRY_LOG_DIR` overrides the folder); skips a run while the same job is still running (a
+  lock directory, taken over after 2 hours); and exits with the job's exit code. Tested in
+  `tests/python/test_run_job.py` with a stand-in Python. Setup steps (generic; the exact steps
+  for this setup's server are in CLAUDE.local.md):
+  1. Clone the repo on the server (`<base>/MagicMirror/modules/MMM-WaStateFerry`, so `config.js`
+     is found at `<base>/MagicMirror/config/config.js`), check out the branch, and copy
+     `config.js` there; or set `FERRY_CONFIG` in the task. If the server can't resolve the
+     database host name in `config.js` (e.g. a `.local` mDNS name) and the database runs on the
+     same machine, use `127.0.0.1` in the server's copy, and redo that after copying it again.
+  2. The code needs **Python 3.9+** (`zoneinfo`). If the system `python3` is older, install a
+     newer Python (or use a container) and create the venv with it:
+     `/path/to/python3.9 -m venv .venv && .venv/bin/pip install PyMySQL` in the module folder.
+     `run_job.sh` uses `.venv`, so the task runs on that Python.
+  3. Schedule `bash <base>/MagicMirror/modules/MMM-WaStateFerry/predictive_helpers/run_job.sh
+     collect` every 30 minutes around the clock, as the user that owns the clone (not root),
+     with an alert (e.g. email) when it exits with a non-zero code.
+
+### Keeping traffic free (owner's requirement)
+
+Traffic collection must **always** stay inside Google's free tier. Every change to traffic
+keeps all of these:
+- **Google Cloud per-day quota** on Compute Routes is the hard backstop (requests past it fail
+  for the rest of the day; it resets at midnight Pacific). Keep `DAILY_LIMIT` below it.
+- **Guards in code**, checked before any call (`events_traffic.skip_reason`, read-only): service
+  hours only (4:30 AM–1:30 AM Seattle time), at most one round per `INTERVAL`, at most
+  `DAILY_LIMIT` calls per Pacific day and `MONTHLY_LIMIT` per month, counted from the rows in
+  `traffic_scores` (each call writes one). The guards count per database, so `FERRY_DEV` runs
+  aren't counted against `FERRY_COVARIATES`; the Google quota counts both.
+- **Pro features only:** never tolls, two-wheeler or large-vehicle routing, or traffic on
+  polylines (Enterprise SKU: 1,000 free/month). A test checks the exact request shape.
+- **Phase 2 (now):** the owner verified in Billing → Reports that the calls bill as "Routes:
+  Compute Routes Pro" (2026-12-01). Quota 150/day (and 5/min); `INTERVAL` 30 min,
+  `DAILY_LIMIT` 90, `MONTHLY_LIMIT` 4,500 (Pro: 5,000 free/month). Expected use ≈ 84 calls/day,
+  ~2,600/month. Phase 1 (before Pro was confirmed) was quota 32/day, `INTERVAL` 90 min,
+  `DAILY_LIMIT` 28, `MONTHLY_LIMIT` 900: free even if billed as Enterprise.
+- **Before any change in call volume** (limits, interval, routes, request fields), re-check
+  Google's current pricing and SKU triggers, and keep 31 days × `DAILY_LIMIT` under the free cap.
+- Free usage appears to be counted across the whole billing account: keep other Google Maps
+  usage off it.
+
 ## Open work
 
-- **Delay prediction** and **fill prediction**: built on the logged data, outside this
-  module (post-processing on the DB side, e.g. Python in `predictive_helpers/`).
-
+- **Prediction data collection and processing:** see "Prediction data".
+- **Delay prediction** and **fill prediction** (modeling): after the data is collected and
+  processed; run ad hoc on more powerful machines, outside this module.
+  - **Modeling backlog:** covariates that don't need collecting, built by the modeling code
+    when it runs:
+    - **Holidays:** Python `holidays` library (`US`, subdivision `WA`), including observed
+      days; e.g. summer 3-day weekends bring more vehicles.
+    - **School calendars:** school breaks change ridership. No calendar feeds exist
+      (Bainbridge Island SD, Seattle Public Schools): a small hand-maintained file from the
+      districts' yearly calendars (OSPI also lists statewide breaks), updated yearly.
+    - **Events** at **Lumen Field** and **T-Mobile Park** (a short walk from Colman Dock): game
+      and concert traffic delays sailings. Sports schedules are well documented, so they're
+      looked up when the model runs, e.g. MLB's free Stats API (`statsapi.mlb.com`, no key) for
+      Mariners home games, and the teams' published schedules for Seahawks, Sounders and Reign.
+      A Ticketmaster collector was built and removed (2026-12-01): its key needs a company email.
 ## Rejected ideas
 
 Ideas that were considered and rejected, with the reason, so they aren't proposed again.
@@ -445,6 +679,8 @@ Raise one again only if circumstances change (and say what changed).
 - **Reusing the schedule via WSF's `cacheflushdate`:** the schedule's flush date changes
   every 5 minutes regardless of content, so skipping unchanged schedules saved almost
   nothing for the added complexity.
+- **NWS api.weather.gov for weather data:** it keeps only 7 days of station observations, so
+  it can't backfill; Open-Meteo is used instead.
 - **A separate indicator for when a backed-up DB queue has been flushed:** not needed. While
   writes are failing (so the queue is backing up), the DB problem is active: red title icon and
   STATUS LED fast pulse. Both clear only on a successful flush, which empties the queue.

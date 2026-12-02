@@ -380,7 +380,9 @@ details are in the MagicMirror log.
   and how late it left on its last crossing. Delays start fresh each day: once the day's last
   sailing has left, and when the schedule moves to a new day.
 - A departed sailing's space count is the last one seen before its scheduled departure.
-  For a late boat, more cars may have boarded after that.
+  For a late boat, more cars may have boarded after that. A late boat still at the dock also
+  shows that frozen count, while the next sailing's count keeps dropping, so it can show more
+  open spaces than the boat after it.
 - Actual departures, last space counts, and cancellations are kept in memory, so
   immediately after a MagicMirror restart, sailings that already left show estimates.
 - Removed sailings are detected only on simple two-terminal routes (e.g. Bainbridge Island ↔

@@ -109,6 +109,7 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
   raw rows, weather (coordinates from WSDOT and its failures, current and backfill requests,
+  retries of current requests with no response, the temporary diagnostics running only then,
   Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
   (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
   stopping the run before any call, limits under the Pro free cap), table
@@ -118,7 +119,12 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   connection: the guard refusing statements outside the run-log database, table creation,
   message size limits, the 14-day cleanup, a run-log failure never stopping collection, the
   request notes from the HTTP helpers (no query string, so no API key; the no-response reason;
-  HTTP errors), and what the runner records per request and per collector.
+  HTTP errors; the timeout passed through), and what the runner records per request and per
+  collector, including the temporary weather diagnostics.
+- `python/test_weather_diagnostics.py` (Python, `unittest`, same command; temporary, removed
+  with `weather_diagnostics.py`): each check with a stand-in resolver, sockets and curl (TCP and
+  TLS timed separately, a stalled handshake, proxy variable names but never values), and a
+  failing check not stopping the others.
 - `delays.test.js`: delay tracking and the end-of-day / new-day flush, through
   `buildSailings` directly (pure; no stand-ins needed).
 - `refresh.test.js`: pre-departure refreshes, DB rows per refresh (and the daily timetable row),
@@ -584,6 +590,16 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   station readings. Table `FERRY_COVARIATES.weather_snapshots(id, snapshot_utc, source
   ("current" | "backfill"), terminal_id, latitude, longitude, range_start, range_end (Seattle
   dates, backfill only), http_status, body)`: one raw row per terminal per run.
+  - **Retry:** a current-weather request that gets no response is tried up to 3 times, 5 s
+    apart, with a 10 s timeout each (`CURRENT_TRIES`, `RETRY_PAUSE_S`, `CURRENT_TIMEOUT_S`);
+    the row keeps the first response, or NULL status and body if none came. HTTP errors (e.g.
+    429, 503) are stored as they are, not retried. Each try is its own line in the run log.
+    Backfill isn't retried (it's run by hand).
+  - **Temporary diagnostics** (`weather_diagnostics.py`, code marked `TEMPORARY (weather
+    diagnosis)`): after any try with no response, one check of where the connection stalls,
+    recorded in the run log (see "Run log"). Added because scheduled runs on the server failed
+    in stretches of hours with the TLS handshake to `api.open-meteo.com` timing out; remove
+    once the cause is known.
   - **Backfill:** `events_weather.py backfill START END` (Seattle dates, inclusive) stores
     hourly weather for that range from Open-Meteo's **historical forecast** API (same models as
     "current", 2022 to today; UTC times; the request covers the UTC dates spanning the Seattle
@@ -658,6 +674,14 @@ What each scheduled run did and why anything failed, in its own database, **`FER
   `warning` when some of its requests failed ("2 row(s) written; 2 of 3 request(s) failed"),
   or `error` with the traceback in `detail` when it failed. A run still "running" with no
   finish time stopped partway.
+- **Weather diagnostics (temporary):** after an Open-Meteo request with no response, one
+  `warning` message `weather: diagnostics: …` (not counted as a failed request), also written
+  to the log file. The message is a one-line summary; `detail` has the full results as JSON:
+  what `api.open-meteo.com` resolves to (IPv4/IPv6), TCP connect and TLS handshake times to its
+  IPv4 address, a `curl -4` attempt with its step timings, the same TCP/TLS check against
+  `historical-forecast-api.open-meteo.com`, and the task's environment (user, Python, OpenSSL,
+  certificate paths, names of any proxy variables set, never their values). Each check stops
+  after 10 s and can't stop collection.
 - **Short-lived:** every run deletes rows older than 14 days (`RETENTION_DAYS`). This is the
   only code allowed to update or delete: `runlog.write` refuses any statement that targets
   another database, or a database whose name doesn't contain `RUNLOG`.
@@ -697,6 +721,9 @@ keeps all of these:
 ## Open work
 
 - **Prediction data collection and processing:** see "Prediction data".
+- **Remove the temporary weather diagnostics** once the cause of the Open-Meteo stalls is known:
+  `weather_diagnostics.py`, its test file, everything marked `TEMPORARY (weather diagnosis)`,
+  and its notes in this file. Keep the retry.
 - **Delay prediction** and **fill prediction** (modeling): after the data is collected and
   processed; run ad hoc on more powerful machines, outside this module.
   - **Modeling backlog:** covariates that don't need collecting, built by the modeling code

@@ -69,10 +69,10 @@ def read_settings(path=None):
     }
 
 
-def fetch(url):
+def fetch(url, timeout=HTTP_TIMEOUT_S):
     """GET a URL. Returns (http_status, body_text); (None, None) if no response arrived."""
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    return _send("GET", url, request)
+    return _send("GET", url, request, timeout=timeout)
 
 
 def post_json(url, payload, headers):
@@ -82,14 +82,14 @@ def post_json(url, payload, headers):
     return _send("POST", url, request)
 
 
-def _send(method, url, request, urlopen=None):
+def _send(method, url, request, urlopen=None, timeout=HTTP_TIMEOUT_S):
     """Send a request; (http_status, body_text), or (None, None) if no response arrived.
     Notes the request in request_log when the runner has set one."""
     urlopen = urlopen or urllib.request.urlopen
     started = time.monotonic()
     status, body, error = None, None, None
     try:
-        with urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+        with urlopen(request, timeout=timeout) as response:
             status, body = response.status, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as http_error:  # an HTTP error still has a status and a body worth keeping
         status, body = http_error.code, http_error.read().decode("utf-8", "replace")

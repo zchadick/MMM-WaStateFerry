@@ -14,15 +14,20 @@ API (the same weather models as "current"), one row per terminal per request (so
   python3 events_weather.py gaps 2026-11-01 2026-11-10   # read-only: half-hours with no snapshot
 
 Units are Open-Meteo's metric defaults (°C, mm, km/h, m).
+
+A current-weather request that gets no response is retried (CURRENT_TRIES tries in all,
+RETRY_PAUSE_S apart, CURRENT_TIMEOUT_S each); HTTP errors are stored as they are.
 """
 
 import argparse
 import datetime
 import json
 import sys
+import time
 from zoneinfo import ZoneInfo
 
 import events_common as common
+import weather_diagnostics  # TEMPORARY (weather diagnosis)
 
 TABLE = "weather_snapshots"
 COLUMNS = ["snapshot_utc", "source", "terminal_id", "latitude", "longitude", "range_start", "range_end",
@@ -49,6 +54,9 @@ CURRENT_API = "https://api.open-meteo.com/v1/forecast"
 BACKFILL_API = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 SEATTLE = ZoneInfo("America/Los_Angeles")
 SLOT = datetime.timedelta(minutes=30)
+CURRENT_TRIES = 3
+CURRENT_TIMEOUT_S = 10
+RETRY_PAUSE_S = 5
 
 
 class WeatherError(Exception):
@@ -70,11 +78,26 @@ def terminal_coordinates(settings, fetch):
     return coordinates
 
 
-def current_rows(settings, fetch, now):
+def fetch_current(fetch, url, sleep=time.sleep, misses=None):
+    """GET current weather, retrying a request that gets no response (see module docs).
+    Each try with no response is added to `misses` when given. Returns (status, body)."""
+    for attempt in range(1, CURRENT_TRIES + 1):
+        status, body = fetch(url, timeout=CURRENT_TIMEOUT_S)
+        if status is not None:
+            return status, body
+        if misses is not None:
+            misses.append(url)
+        if attempt < CURRENT_TRIES:
+            sleep(RETRY_PAUSE_S)
+    return None, None
+
+
+def current_rows(settings, fetch, now, sleep=time.sleep, misses=None):
     """One normal run: current weather at each terminal, one row each."""
     rows = []
     for terminal, (lat, lon) in terminal_coordinates(settings, fetch).items():
-        status, body = fetch(f"{CURRENT_API}?latitude={lat}&longitude={lon}&current={','.join(FIELDS)}&timezone=GMT")
+        status, body = fetch_current(fetch, f"{CURRENT_API}?latitude={lat}&longitude={lon}&current={','.join(FIELDS)}&timezone=GMT",
+                                     sleep, misses)
         rows.append([now, "current", terminal, lat, lon, None, None, status, body])
     return rows
 
@@ -97,11 +120,18 @@ def backfill_rows(settings, fetch, now, start, end):
     return rows
 
 
-def collect(settings, conn, fetch=common.fetch, now=None):
+def collect(settings, conn, fetch=common.fetch, now=None, sleep=time.sleep, diagnose=None):
     """One normal collection run. Returns the number of rows written."""
-    rows = current_rows(settings, fetch, now or common.utc_now())
+    misses = []
+    rows = current_rows(settings, fetch, now or common.utc_now(), sleep, misses)
     common.ensure_table(conn, TABLE, CREATE_SQL)
     common.insert_rows(conn, TABLE, COLUMNS, rows)
+    # TEMPORARY (weather diagnosis): after any try with no response, check where the connection
+    # stalls and note it for the run log (the runner records it as its own message).
+    if misses:
+        summary, detail = (diagnose or weather_diagnostics.run)()
+        if common.request_log is not None:
+            common.request_log.append({"diagnostic": summary, "detail": detail})
     return len(rows)
 
 

@@ -188,6 +188,13 @@ class RequestLogTest(unittest.TestCase):
         self.assertEqual(self.send(urlopen), (503, "down"))
         self.assertEqual(events_common.request_log[0]["status"], 503)
 
+    def test_the_timeout_is_passed_to_the_request(self):
+        seen = []
+        events_common._send("GET", "https://h/p", object(), urlopen=lambda request, timeout: seen.append(timeout) or Response(200, "{}"))
+        events_common._send("GET", "https://h/p", object(), urlopen=lambda request, timeout: seen.append(timeout) or Response(200, "{}"),
+                            timeout=10)
+        self.assertEqual(seen, [events_common.HTTP_TIMEOUT_S, 10])
+
     def test_nothing_is_noted_outside_a_run(self):
         events_common.request_log = None
         self.send(lambda request, timeout: Response(200, "{}"))
@@ -222,6 +229,24 @@ class RunnerRecordsTest(unittest.TestCase):
         ])
         self.assertEqual(lines, [no_response, "weather: 2 row(s) written; 1 of 2 request(s) failed"])
         self.assertIsNone(events_common.request_log)
+
+    def test_diagnostics_are_their_own_message_and_not_counted_as_requests(self):
+        # TEMPORARY (weather diagnosis)
+        class Weather:
+            @staticmethod
+            def collect(settings, conn):
+                events_common.request_log.append({"method": "GET", "where": "api.open-meteo.com/v1/forecast",
+                                                  "status": None, "seconds": 10.0, "error": "TimeoutError: timed out"})
+                events_common.request_log.append({"method": "GET", "where": "api.open-meteo.com/v1/forecast",
+                                                  "status": 200, "seconds": 0.1, "error": None})
+                events_common.request_log.append({"diagnostic": "diagnostics: dns 1 IPv4 0 IPv6", "detail": '{"dns": {}}'})
+                return 1
+
+        failed, lines, records = self.run_collectors([("weather", Weather)])
+        self.assertEqual(failed, [])
+        self.assertIn(("warning", "weather: diagnostics: dns 1 IPv4 0 IPv6", "weather", '{"dns": {}}'), records)
+        self.assertEqual(records[-1], ("warning", "weather: 1 row(s) written; 1 of 2 request(s) failed", "weather"))
+        self.assertIn("weather: diagnostics: dns 1 IPv4 0 IPv6", lines)
 
     def test_an_http_error_is_a_warning(self):
         class Bulletins:

@@ -50,6 +50,11 @@ def run(settings, conn, collectors=COLLECTORS, log=print, record=None):
             requests, common.request_log = common.request_log, None
         problems = 0
         for req in requests:
+            if "diagnostic" in req:  # TEMPORARY (weather diagnosis): a note, not a request
+                message = f"{name}: {req['diagnostic']}"
+                record("warning", message, name, req["detail"])
+                log(message)
+                continue
             level, message = _request_line(name, req)
             record(level, message, name)
             if level != "info":
@@ -62,7 +67,7 @@ def run(settings, conn, collectors=COLLECTORS, log=print, record=None):
             record("error", result, name, error_detail)
         else:
             if problems:
-                result += f"; {problems} of {len(requests)} request(s) failed"
+                result += f"; {problems} of {sum('diagnostic' not in r for r in requests)} request(s) failed"
             log(result)
             record("warning" if problems else "info", result, name)
     return failed

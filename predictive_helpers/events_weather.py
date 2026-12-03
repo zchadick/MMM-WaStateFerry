@@ -15,8 +15,9 @@ API (the same weather models as "current"), one row per terminal per request (so
 
 Units are Open-Meteo's metric defaults (°C, mm, km/h, m).
 
-A current-weather request that gets no response is retried (CURRENT_TRIES tries in all,
-RETRY_PAUSE_S apart, CURRENT_TIMEOUT_S each); HTTP errors are stored as they are.
+A normal run waits START_DELAY_S first, so Open-Meteo isn't called at :00 or :30, when its free
+API is busiest and drops connections. A current-weather request that gets no response is retried,
+waiting RETRY_PAUSES_S between tries (CURRENT_TIMEOUT_S each); HTTP errors are stored as they are.
 """
 
 import argparse
@@ -54,9 +55,9 @@ CURRENT_API = "https://api.open-meteo.com/v1/forecast"
 BACKFILL_API = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 SEATTLE = ZoneInfo("America/Los_Angeles")
 SLOT = datetime.timedelta(minutes=30)
-CURRENT_TRIES = 3
+START_DELAY_S = 240                 # Open-Meteo is busiest at the full hour and half-hour
 CURRENT_TIMEOUT_S = 10
-RETRY_PAUSE_S = 5
+RETRY_PAUSES_S = (30, 60, 120)      # up to 3 retries, so 4 tries in all
 
 
 class WeatherError(Exception):
@@ -81,14 +82,14 @@ def terminal_coordinates(settings, fetch):
 def fetch_current(fetch, url, sleep=time.sleep, misses=None):
     """GET current weather, retrying a request that gets no response (see module docs).
     Each try with no response is added to `misses` when given. Returns (status, body)."""
-    for attempt in range(1, CURRENT_TRIES + 1):
+    for pause in RETRY_PAUSES_S + (None,):
         status, body = fetch(url, timeout=CURRENT_TIMEOUT_S)
         if status is not None:
             return status, body
         if misses is not None:
             misses.append(url)
-        if attempt < CURRENT_TRIES:
-            sleep(RETRY_PAUSE_S)
+        if pause is not None:
+            sleep(pause)
     return None, None
 
 
@@ -121,7 +122,9 @@ def backfill_rows(settings, fetch, now, start, end):
 
 
 def collect(settings, conn, fetch=common.fetch, now=None, sleep=time.sleep, diagnose=None):
-    """One normal collection run. Returns the number of rows written."""
+    """One normal collection run, after waiting START_DELAY_S (the snapshot time is taken after
+    the wait). Returns the number of rows written."""
+    sleep(START_DELAY_S)
     misses = []
     rows = current_rows(settings, fetch, now or common.utc_now(), sleep, misses)
     common.ensure_table(conn, TABLE, CREATE_SQL)

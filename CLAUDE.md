@@ -75,6 +75,8 @@ table in README.md "Options"):
 - `map`: map entries only; see "Map view".
 - `predictionDb` (optional): `host`, `user`, `password`, `database` (all four turn DB logging
   on), optional `port` (default 3306). See Prediction database.
+- `collectors` (optional): `userAgent`, read only by the prediction-data collectors on the
+  collection/database server (see "Prediction data" → "Collection"); the page ignores it.
 - `gpio` (optional, sailings entry only): `statusLed`, `refreshLed`, `buttons` (GPIO/BCM numbers;
   each part off unless set), and `buttonCooldown` (default 30 s): presses within this time of the
   last *button* refresh are ignored (timer and pre-departure refreshes don't count). See GPIO.
@@ -109,12 +111,15 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
   raw rows, weather (coordinates from WSDOT and its failures, current and backfill requests,
-  retries of current requests with no response, the temporary diagnostics running only then,
+  the 4-minute wait before a normal run, retries of current requests with no response (30, 60,
+  120 s apart), the temporary diagnostics running only then,
   Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
   (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
   stopping the run before any call, limits under the Pro free cap), table
   creation and inserts, the runner continuing past a failing collector, and an insert-only
-  check of the collector code.
+  check of the collector code, the runner's collector order (weather last), and the `User-Agent`
+  (built at run time, `collectors.userAgent` replacing it, MagicMirror's own never used, sent on
+  every request).
 - `python/test_runlog.py` (Python, `unittest`, same command): the run log with a stand-in
   connection: the guard refusing statements outside the run-log database, table creation,
   message size limits, the 14-day cleanup, a run-log failure never stopping collection, the
@@ -565,9 +570,14 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   `FERRY`). Insert-only, like `FERRY`: collectors never update or delete rows.
 - **Scripts** (Python, in `predictive_helpers/`), all prefixed `events_`:
   - `events_collect.py`: the runner, the only scheduled task on the server. Runs each collector in
-    turn and logs a failure without stopping the others.
+    turn (bulletins, traffic, then weather, which waits before calling Open-Meteo) and logs a
+    failure without stopping the others.
   - `events_common.py`: shared code (read `config.js`, connect to the DB, insert rows, HTTP
-    requests).
+    requests). Every request sends a `User-Agent`, as a courtesy to the APIs' operators: built at
+    run time from the module's version (`package.json`) and Python's, e.g.
+    `MMM-WaStateFerry/1.0.0 (Python 3.9)` (`default_user_agent`), or the sailings entry's
+    `collectors.userAgent` when set (it replaces the default; contact details, if wanted, go
+    there, never in the repo). MagicMirror's own top-level `userAgent` isn't used.
   - `runlog.py`: the run log (see "Run log"); not a collector, so the insert-only check
     doesn't cover it.
   - One collector per signal, each runnable on its own: `events_bulletins.py`,
@@ -590,9 +600,15 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   station readings. Table `FERRY_COVARIATES.weather_snapshots(id, snapshot_utc, source
   ("current" | "backfill"), terminal_id, latitude, longitude, range_start, range_end (Seattle
   dates, backfill only), http_status, body)`: one raw row per terminal per run.
-  - **Retry:** a current-weather request that gets no response is tried up to 3 times, 5 s
-    apart, with a 10 s timeout each (`CURRENT_TRIES`, `RETRY_PAUSE_S`, `CURRENT_TIMEOUT_S`);
-    the row keeps the first response, or NULL status and body if none came. HTTP errors (e.g.
+  - **Start delay:** a normal run waits 4 minutes (`START_DELAY_S`) before its requests, because
+    Open-Meteo's free API is busiest at the full hour and half-hour (many scheduled jobs) and
+    then drops connections (the TLS handshake times out). The snapshot time is taken after the
+    wait. That's why weather runs last in the runner.
+  - **Retry:** a current-weather request that gets no response gets up to 3 retries, waiting
+    30, 60, then 120 s, with a 10 s timeout each try (`RETRY_PAUSES_S`, `CURRENT_TIMEOUT_S`);
+    the row keeps the first response, or NULL status and body if none came. Worst case (every
+    try fails at both terminals) the weather step takes about 12.5 minutes, well inside the
+    30-minute schedule. HTTP errors (e.g.
     429, 503) are stored as they are, not retried. Each try is its own line in the run log.
     Backfill isn't retried (it's run by hand).
   - **Temporary diagnostics** (`weather_diagnostics.py`, code marked `TEMPORARY (weather
@@ -625,7 +641,8 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   `apiKeys.google`; without it the collector fails clearly (the others still run).
 - **Settings** (`events_common.read_settings`): from the MMM-WaStateFerry sailings entry in
   `config.js`: `apiKeys.wsdot`, `apiKeys.google` (traffic only), `route.departingTerminalID` / `arrivingTerminalID`, and
-  `predictionDb.host` / `user` / `password` (optional `port`). Default path: the MagicMirror
+  `predictionDb.host` / `user` / `password` (optional `port`), and optional
+  `collectors.userAgent` (see `events_common.py` above). Default path: the MagicMirror
   install the module sits in (`../../../config/config.js` from `predictive_helpers/`);
   `FERRY_CONFIG=/path/to/config.js` overrides it (e.g. on the server). A missing value stops the
   run with an error naming the setting. `FERRY_COVARIATES_DB=FERRY_DEV` writes to a separate

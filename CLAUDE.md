@@ -176,9 +176,10 @@ or CPU growth. Run it for at least 48 hours on the Pi with the change deployed
 ### Testing on the collection/database server
 
 For the prediction-data collection (see "Prediction data" → "Scheduling on the collection/database
-server"). Claude can't reach the server: the owner runs the **(owner)** steps over SSH or in the
-server's admin interface; **(Claude)** steps are read-only DB queries from the Mac. Commands run
-in the module folder unless noted. Machine-specific commands are in CLAUDE.local.md.
+server"). Claude has no command-line access to the server: the owner runs the **(owner)** steps
+over SSH or in the server's admin interface; **(Claude)** steps are read-only DB queries from the
+development machine. Commands run in the module folder unless noted. Machine-specific commands
+are in CLAUDE.local.md.
 
 1. **Before scheduling**
    1. (owner) `python3 --version` is 3.9+; `.venv/bin/python -c "import pymysql"` prints nothing.

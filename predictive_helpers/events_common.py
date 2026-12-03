@@ -15,6 +15,7 @@ import datetime
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +32,22 @@ request_log = None
 
 # config.js next to this module in a MagicMirror install (modules/MMM-WaStateFerry/predictive_helpers/..)
 DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "config", "config.js")
+
+
+def default_user_agent():
+    """The User-Agent built at run time, like MagicMirror's own: this module's version (from its
+    package.json) and Python's, e.g. "MMM-WaStateFerry/1.0.0 (Python 3.9)"."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "package.json"), encoding="utf-8") as f:
+            version = "/" + json.load(f)["version"]
+    except (OSError, ValueError, KeyError):
+        version = ""
+    return f"MMM-WaStateFerry{version} (Python {sys.version_info.major}.{sys.version_info.minor})"
+
+
+# The User-Agent every request sends, as a courtesy to the APIs' operators: the default above, or
+# the sailings entry's collectors.userAgent once read_settings has run.
+user_agent = default_user_agent()
 
 
 class SettingsError(Exception):
@@ -50,13 +67,17 @@ def _optional(pattern, text):
 
 
 def read_settings(path=None):
-    """The collectors' settings from config.js: API keys, route terminal IDs, and DB settings.
+    """The collectors' settings from config.js: API keys, route terminal IDs, DB settings, and the
+    User-Agent (collectors.userAgent, else the default; also set for every request from here on).
     Keys only some collectors need (google) are None when missing; those collectors fail clearly."""
+    global user_agent
     path = path or os.environ.get("FERRY_CONFIG", DEFAULT_CONFIG)
     with open(path, encoding="utf-8") as f:
         text = f.read()
     db = _find(r"predictionDb\s*:\s*\{(.*?)\}", text, "predictionDb")
     port = re.search(r"\bport\s*:\s*(\d+)", db)
+    # only inside the collectors group, never MagicMirror's own top-level userAgent
+    user_agent = _optional(r"\bcollectors\s*:\s*\{[^{}]*?\buserAgent\s*:\s*\"([^\"]*)\"", text) or default_user_agent()
     return {
         "wsdot_key": _find(r"\bwsdot\s*:\s*\"([^\"]*)\"", text, "apiKeys.wsdot"),
         "google_key": _optional(r"\bgoogle\s*:\s*\"([^\"]*)\"", text),
@@ -66,19 +87,20 @@ def read_settings(path=None):
         "db_port": int(port.group(1)) if port else 3306,
         "db_user": _find(r"\buser\s*:\s*\"([^\"]*)\"", db, "predictionDb.user"),
         "db_password": _find(r"\bpassword\s*:\s*\"([^\"]*)\"", db, "predictionDb.password"),
+        "user_agent": user_agent,
     }
 
 
 def fetch(url, timeout=HTTP_TIMEOUT_S):
     """GET a URL. Returns (http_status, body_text); (None, None) if no response arrived."""
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": user_agent})
     return _send("GET", url, request, timeout=timeout)
 
 
 def post_json(url, payload, headers):
     """POST a JSON body. Returns (http_status, body_text); (None, None) if no response arrived."""
     request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST",
-                                     headers={"Content-Type": "application/json", **headers})
+                                     headers={"Content-Type": "application/json", "User-Agent": user_agent, **headers})
     return _send("POST", url, request)
 
 

@@ -21,7 +21,9 @@ import events_weather
 import events_common as common
 import runlog
 
-COLLECTORS = [("bulletins", events_bulletins), ("weather", events_weather), ("traffic", events_traffic)]
+# Weather goes last: it waits a few minutes before calling Open-Meteo (see events_weather.py), and
+# the others should keep running on the half-hour (traffic's interval guard counts from its last call).
+COLLECTORS = [("bulletins", events_bulletins), ("traffic", events_traffic), ("weather", events_weather)]
 
 
 def _request_line(name, req):

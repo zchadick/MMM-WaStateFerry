@@ -5,11 +5,13 @@ Run from the module directory:  python3 -m unittest discover -s tests/python -v
 
 import datetime
 import glob
+import json
 import os
 import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HELPERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "predictive_helpers")
 sys.path.insert(0, HELPERS)
@@ -104,7 +106,8 @@ class ReadSettingsTest(unittest.TestCase):
             os.unlink(path)
         self.assertEqual(settings, {
             "wsdot_key": "TEST-KEY", "google_key": None, "departing_terminal_id": 3, "arriving_terminal_id": 7,
-            "db_host": "db-host", "db_port": 3306, "db_user": "db-user", "db_password": "p@ss/word!"})
+            "db_host": "db-host", "db_port": 3306, "db_user": "db-user", "db_password": "p@ss/word!",
+            "user_agent": events_common.default_user_agent()})
 
     def test_port_is_read_when_set(self):
         path = write_config(SAMPLE_CONFIG.replace('database: "FERRY"', 'database: "FERRY",\n\t\t\t\t\tport: 3307'))
@@ -127,6 +130,27 @@ class ReadSettingsTest(unittest.TestCase):
             self.assertEqual(events_common.read_settings(path)["google_key"], "G-KEY")
         finally:
             os.unlink(path)
+
+    def test_the_user_agent_comes_from_collectors_userAgent_and_is_used_from_then_on(self):
+        text = SAMPLE_CONFIG.replace("let config = {", 'let config = {\n\tuserAgent: "MagicMirror-own",')  # MagicMirror's, not ours
+        path = write_config(text.replace('route: {', 'collectors: { userAgent: "my-collector (me@example.org)" },\n\t\t\t\troute: {'))
+        try:
+            self.assertEqual(events_common.read_settings(path)["user_agent"], "my-collector (me@example.org)")
+            self.assertEqual(events_common.user_agent, "my-collector (me@example.org)")
+        finally:
+            os.unlink(path)
+            events_common.user_agent = events_common.default_user_agent()
+        path = write_config(text)
+        try:  # MagicMirror's top-level userAgent is never used
+            self.assertEqual(events_common.read_settings(path)["user_agent"], events_common.default_user_agent())
+        finally:
+            os.unlink(path)
+
+    def test_the_default_user_agent_is_built_at_run_time_from_the_module_and_python_versions(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "package.json"), encoding="utf-8") as f:
+            version = json.load(f)["version"]
+        self.assertEqual(events_common.default_user_agent(),
+                         f"MMM-WaStateFerry/{version} (Python {sys.version_info.major}.{sys.version_info.minor})")
 
     def test_the_config_path_can_come_from_FERRY_CONFIG(self):
         path = write_config(SAMPLE_CONFIG)
@@ -219,17 +243,35 @@ class WeatherTest(unittest.TestCase):
         self.assertEqual([r[7:] for r in rows], [[200, '{"a": 1}'], [200, '{"b": 2}']])
         self.assertEqual(urls[1], urls[2])  # terminal 3 asked twice, then terminal 7 once
         self.assertEqual(timeouts, [10, 10, 10])
-        self.assertEqual(pauses, [5])
+        self.assertEqual(pauses, [30])
         self.assertEqual(misses, [urls[1]])
 
-    def test_after_three_tries_with_no_response_the_row_has_no_status(self):
+    def test_retries_wait_longer_each_time(self):
+        pauses = []
+        fetch = weather_fetch([], weather=[(None, None)] * 3 + [(200, "{}"), (200, "{}")])
+        rows = events_weather.current_rows(SETTINGS, fetch, NOW, sleep=pauses.append)
+        self.assertEqual([r[7:] for r in rows], [[200, "{}"], [200, "{}"]])  # the 4th try answered
+        self.assertEqual(pauses, [30, 60, 120])
+
+    def test_after_four_tries_with_no_response_the_row_has_no_status(self):
         urls, pauses, misses = [], [], []
-        fetch = weather_fetch(urls, weather=[(None, None)] * 3 + [(200, "{}")])
+        fetch = weather_fetch(urls, weather=[(None, None)] * 4 + [(200, "{}")])
         rows = events_weather.current_rows(SETTINGS, fetch, NOW, sleep=pauses.append, misses=misses)
         self.assertEqual([r[7:] for r in rows], [[None, None], [200, "{}"]])
-        self.assertEqual(len(urls), 1 + 3 + 1)
-        self.assertEqual(pauses, [5, 5])  # no pause after the last try
-        self.assertEqual(len(misses), 3)
+        self.assertEqual(len(urls), 1 + 4 + 1)
+        self.assertEqual(pauses, [30, 60, 120])  # no pause after the last try
+        self.assertEqual(len(misses), 4)
+
+    def test_a_normal_run_waits_four_minutes_before_any_request_and_stamps_rows_after_the_wait(self):
+        events = []
+        fetch = weather_fetch(events)
+        later = NOW + datetime.timedelta(minutes=4)
+        conn = FakeConnection()
+        with mock.patch.object(events_common, "utc_now", lambda: later):
+            events_weather.collect(SETTINGS, conn, fetch=fetch, sleep=lambda s: events.append(("sleep", s)))
+        self.assertEqual(events[0], ("sleep", 240))
+        self.assertEqual(len(events), 1 + 3)  # the wait, then WSDOT and two Open-Meteo requests
+        self.assertEqual([r[0] for r in conn.inserted], [later, later])
 
     def test_an_http_error_is_not_retried(self):
         urls, pauses = [], []
@@ -243,7 +285,7 @@ class WeatherTest(unittest.TestCase):
         diagnose = lambda: calls.append(1) or ("diagnostics: x", "{}")
         events_common.request_log = []
         try:
-            events_weather.collect(SETTINGS, FakeConnection(), fetch=weather_fetch([]), now=NOW, diagnose=diagnose)
+            events_weather.collect(SETTINGS, FakeConnection(), fetch=weather_fetch([]), now=NOW, sleep=lambda s: None, diagnose=diagnose)
             self.assertEqual((calls, events_common.request_log), ([], []))
             fetch = weather_fetch([], weather=[(None, None), (200, "{}"), (200, "{}")])
             events_weather.collect(SETTINGS, FakeConnection(), fetch=fetch, now=NOW, sleep=lambda s: None, diagnose=diagnose)
@@ -266,7 +308,7 @@ class WeatherTest(unittest.TestCase):
 
     def test_collect_and_backfill_write_to_weather_snapshots(self):
         conn = FakeConnection()
-        self.assertEqual(events_weather.collect(SETTINGS, conn, fetch=weather_fetch([]), now=NOW), 2)
+        self.assertEqual(events_weather.collect(SETTINGS, conn, fetch=weather_fetch([]), now=NOW, sleep=lambda s: None), 2)
         events_weather.backfill(SETTINGS, conn, datetime.date(2026, 10, 20), datetime.date(2026, 10, 21), fetch=weather_fetch([]), now=NOW)
         self.assertIn("CREATE TABLE IF NOT EXISTS `FERRY_COVARIATES`.`weather_snapshots`", conn.statements[1])
         self.assertTrue(conn.statements[2].startswith("INSERT INTO `FERRY_COVARIATES`.`weather_snapshots` (snapshot_utc, source, terminal_id"))
@@ -309,8 +351,30 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("broken: FAILED: source down", lines)
         self.assertIn("working: 2 row(s) written", lines)
 
-    def test_every_collector_is_registered(self):
-        self.assertEqual([name for name, _ in events_collect.COLLECTORS], ["bulletins", "weather", "traffic"])
+    def test_every_collector_is_registered_with_weather_last(self):
+        # weather waits before calling Open-Meteo, so it runs last and the others stay on the half-hour
+        self.assertEqual([name for name, _ in events_collect.COLLECTORS], ["bulletins", "traffic", "weather"])
+
+
+class UserAgentTest(unittest.TestCase):
+    def test_every_request_names_the_collector_in_its_user_agent(self):
+        seen = []
+
+        class Response:
+            status = 200
+            def read(self): return b"{}"
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        def urlopen(request, timeout):
+            seen.append(request.get_header("User-agent"))
+            return Response()
+
+        with mock.patch.object(events_common.urllib.request, "urlopen", urlopen):
+            events_common.fetch("https://api.example.com/v1/x")
+            events_common.post_json("https://api.example.com/v1/y", {}, {"X-Key": "k"})
+        self.assertEqual(seen, [events_common.user_agent] * 2)
+        self.assertIn("MMM-WaStateFerry", events_common.user_agent)
 
 
 TRAFFIC_SETTINGS = dict(SETTINGS, google_key="G-KEY")

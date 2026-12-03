@@ -237,14 +237,13 @@ class WeatherTest(unittest.TestCase):
         self.assertEqual([r[7:] for r in rows], [[None, None], [None, None]])
 
     def test_no_response_is_retried_with_a_short_timeout_until_one_arrives(self):
-        urls, timeouts, pauses, misses = [], [], [], []
+        urls, timeouts, pauses = [], [], []
         fetch = weather_fetch(urls, weather=[(None, None), (200, '{"a": 1}'), (200, '{"b": 2}')], timeouts=timeouts)
-        rows = events_weather.current_rows(SETTINGS, fetch, NOW, sleep=pauses.append, misses=misses)
+        rows = events_weather.current_rows(SETTINGS, fetch, NOW, sleep=pauses.append)
         self.assertEqual([r[7:] for r in rows], [[200, '{"a": 1}'], [200, '{"b": 2}']])
         self.assertEqual(urls[1], urls[2])  # terminal 3 asked twice, then terminal 7 once
         self.assertEqual(timeouts, [10, 10, 10])
         self.assertEqual(pauses, [30])
-        self.assertEqual(misses, [urls[1]])
 
     def test_retries_wait_longer_each_time(self):
         pauses = []
@@ -254,13 +253,12 @@ class WeatherTest(unittest.TestCase):
         self.assertEqual(pauses, [30, 60, 120])
 
     def test_after_four_tries_with_no_response_the_row_has_no_status(self):
-        urls, pauses, misses = [], [], []
+        urls, pauses = [], []
         fetch = weather_fetch(urls, weather=[(None, None)] * 4 + [(200, "{}")])
-        rows = events_weather.current_rows(SETTINGS, fetch, NOW, sleep=pauses.append, misses=misses)
+        rows = events_weather.current_rows(SETTINGS, fetch, NOW, sleep=pauses.append)
         self.assertEqual([r[7:] for r in rows], [[None, None], [200, "{}"]])
         self.assertEqual(len(urls), 1 + 4 + 1)
         self.assertEqual(pauses, [30, 60, 120])  # no pause after the last try
-        self.assertEqual(len(misses), 4)
 
     def test_a_normal_run_waits_four_minutes_before_any_request_and_stamps_rows_after_the_wait(self):
         events = []
@@ -278,21 +276,6 @@ class WeatherTest(unittest.TestCase):
         rows = events_weather.current_rows(SETTINGS, weather_fetch(urls, weather=(429, "busy")), NOW, sleep=pauses.append)
         self.assertEqual([r[7:] for r in rows], [[429, "busy"], [429, "busy"]])
         self.assertEqual((len(urls), pauses), (3, []))
-
-    def test_diagnostics_run_only_after_a_try_with_no_response_and_go_to_the_request_log(self):
-        # TEMPORARY (weather diagnosis)
-        calls = []
-        diagnose = lambda: calls.append(1) or ("diagnostics: x", "{}")
-        events_common.request_log = []
-        try:
-            events_weather.collect(SETTINGS, FakeConnection(), fetch=weather_fetch([]), now=NOW, sleep=lambda s: None, diagnose=diagnose)
-            self.assertEqual((calls, events_common.request_log), ([], []))
-            fetch = weather_fetch([], weather=[(None, None), (200, "{}"), (200, "{}")])
-            events_weather.collect(SETTINGS, FakeConnection(), fetch=fetch, now=NOW, sleep=lambda s: None, diagnose=diagnose)
-            self.assertEqual(calls, [1])
-            self.assertEqual(events_common.request_log, [{"diagnostic": "diagnostics: x", "detail": "{}"}])
-        finally:
-            events_common.request_log = None
 
     def test_backfill_requests_the_utc_dates_covering_the_seattle_dates_hourly(self):
         urls = []

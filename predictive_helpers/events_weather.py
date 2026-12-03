@@ -28,7 +28,6 @@ import time
 from zoneinfo import ZoneInfo
 
 import events_common as common
-import weather_diagnostics  # TEMPORARY (weather diagnosis)
 
 TABLE = "weather_snapshots"
 COLUMNS = ["snapshot_utc", "source", "terminal_id", "latitude", "longitude", "range_start", "range_end",
@@ -79,26 +78,24 @@ def terminal_coordinates(settings, fetch):
     return coordinates
 
 
-def fetch_current(fetch, url, sleep=time.sleep, misses=None):
+def fetch_current(fetch, url, sleep=time.sleep):
     """GET current weather, retrying a request that gets no response (see module docs).
-    Each try with no response is added to `misses` when given. Returns (status, body)."""
+    Returns (status, body)."""
     for pause in RETRY_PAUSES_S + (None,):
         status, body = fetch(url, timeout=CURRENT_TIMEOUT_S)
         if status is not None:
             return status, body
-        if misses is not None:
-            misses.append(url)
         if pause is not None:
             sleep(pause)
     return None, None
 
 
-def current_rows(settings, fetch, now, sleep=time.sleep, misses=None):
+def current_rows(settings, fetch, now, sleep=time.sleep):
     """One normal run: current weather at each terminal, one row each."""
     rows = []
     for terminal, (lat, lon) in terminal_coordinates(settings, fetch).items():
         status, body = fetch_current(fetch, f"{CURRENT_API}?latitude={lat}&longitude={lon}&current={','.join(FIELDS)}&timezone=GMT",
-                                     sleep, misses)
+                                     sleep)
         rows.append([now, "current", terminal, lat, lon, None, None, status, body])
     return rows
 
@@ -121,20 +118,13 @@ def backfill_rows(settings, fetch, now, start, end):
     return rows
 
 
-def collect(settings, conn, fetch=common.fetch, now=None, sleep=time.sleep, diagnose=None):
+def collect(settings, conn, fetch=common.fetch, now=None, sleep=time.sleep):
     """One normal collection run, after waiting START_DELAY_S (the snapshot time is taken after
     the wait). Returns the number of rows written."""
     sleep(START_DELAY_S)
-    misses = []
-    rows = current_rows(settings, fetch, now or common.utc_now(), sleep, misses)
+    rows = current_rows(settings, fetch, now or common.utc_now(), sleep)
     common.ensure_table(conn, TABLE, CREATE_SQL)
     common.insert_rows(conn, TABLE, COLUMNS, rows)
-    # TEMPORARY (weather diagnosis): after any try with no response, check where the connection
-    # stalls and note it for the run log (the runner records it as its own message).
-    if misses:
-        summary, detail = (diagnose or weather_diagnostics.run)()
-        if common.request_log is not None:
-            common.request_log.append({"diagnostic": summary, "detail": detail})
     return len(rows)
 
 

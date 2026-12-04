@@ -15,14 +15,16 @@ API (the same weather models as "current"), one row per terminal per request (so
 
 Units are Open-Meteo's metric defaults (°C, mm, km/h, m).
 
-A normal run waits START_DELAY_S first, so Open-Meteo isn't called at :00 or :30, when its free
-API is busiest and drops connections. A current-weather request that gets no response is retried,
+A normal run first waits a random time in START_DELAY_RANGE_S (8 to 14 minutes), so Open-Meteo
+isn't called in the minutes after :00 and :30, when its free API is busiest and drops connections,
+nor at the same minute every run. A current-weather request that gets no response is retried,
 waiting RETRY_PAUSES_S between tries (CURRENT_TIMEOUT_S each); HTTP errors are stored as they are.
 """
 
 import argparse
 import datetime
 import json
+import random
 import sys
 import time
 from zoneinfo import ZoneInfo
@@ -54,7 +56,7 @@ CURRENT_API = "https://api.open-meteo.com/v1/forecast"
 BACKFILL_API = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 SEATTLE = ZoneInfo("America/Los_Angeles")
 SLOT = datetime.timedelta(minutes=30)
-START_DELAY_S = 240                 # Open-Meteo is busiest at the full hour and half-hour
+START_DELAY_RANGE_S = (480, 840)    # random wait, s; Open-Meteo is busiest just after :00 and :30
 CURRENT_TIMEOUT_S = 10
 RETRY_PAUSES_S = (30, 60, 120)      # up to 3 retries, so 4 tries in all
 
@@ -119,9 +121,9 @@ def backfill_rows(settings, fetch, now, start, end):
 
 
 def collect(settings, conn, fetch=common.fetch, now=None, sleep=time.sleep):
-    """One normal collection run, after waiting START_DELAY_S (the snapshot time is taken after
-    the wait). Returns the number of rows written."""
-    sleep(START_DELAY_S)
+    """One normal collection run, after a random wait in START_DELAY_RANGE_S (the snapshot time is
+    taken after the wait). Returns the number of rows written."""
+    sleep(random.randint(*START_DELAY_RANGE_S))
     rows = current_rows(settings, fetch, now or common.utc_now(), sleep)
     common.ensure_table(conn, TABLE, CREATE_SQL)
     common.insert_rows(conn, TABLE, COLUMNS, rows)

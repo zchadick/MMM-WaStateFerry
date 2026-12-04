@@ -111,7 +111,7 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   from the module directory, with PyMySQL not needed): the covariate collectors with stand-in
   API responses and a stand-in DB connection: reading `config.js`, the bulletins requests and
   raw rows, weather (coordinates from WSDOT and its failures, current and backfill requests,
-  the 4-minute wait before a normal run, retries of current requests with no response (30, 60,
+  the random 8–14 minute wait before a normal run, the worst-case run fitting in 30 minutes, retries of current requests with no response (30, 60,
   120 s apart), Seattle-to-UTC date ranges across daylight-time changes, the read-only gap listing), traffic
   (Pro-only request shape, only the score kept, failures, service hours, each free-tier guard
   stopping the run before any call, limits under the Pro free cap), table
@@ -596,15 +596,19 @@ Because nothing in `FERRY` can be deleted, raw traffic responses are **never wri
   station readings. Table `FERRY_COVARIATES.weather_snapshots(id, snapshot_utc, source
   ("current" | "backfill"), terminal_id, latitude, longitude, range_start, range_end (Seattle
   dates, backfill only), http_status, body)`: one raw row per terminal per run.
-  - **Start delay:** a normal run waits 4 minutes (`START_DELAY_S`) before its requests, because
-    Open-Meteo's free API is busiest at the full hour and half-hour (many scheduled jobs) and
-    then drops connections (the TLS handshake times out). The snapshot time is taken after the
-    wait. That's why weather runs last in the runner.
+  - **Start delay:** a normal run waits a random 8 to 14 minutes (`START_DELAY_RANGE_S`, whole
+    seconds) before its requests, because Open-Meteo's free API is busiest after the full hour and
+    half-hour (many scheduled jobs) and then drops connections (the TLS handshake times out). A
+    fixed 4-minute wait wasn't enough: in the evenings (about 15:00–03:00 Seattle time) every try
+    from :04 to :08 timed out and tries from about :10 worked. The random time also keeps runs
+    off any one busy minute. The snapshot time is taken after the wait. That's why weather runs
+    last in the runner.
   - **Retry:** a current-weather request that gets no response gets up to 3 retries, waiting
     30, 60, then 120 s, with a 10 s timeout each try (`RETRY_PAUSES_S`, `CURRENT_TIMEOUT_S`);
     the row keeps the first response, or NULL status and body if none came. Worst case (every
-    try fails at both terminals) the weather step takes about 12.5 minutes, well inside the
-    30-minute schedule. HTTP errors (e.g.
+    try fails at both terminals, after the longest wait) the weather step takes about 23 minutes,
+    and the whole run about 25 even if every earlier request also times out: inside the 30-minute
+    schedule, so runs never overlap (a test checks this; keep it when changing the wait or retries). HTTP errors (e.g.
     429, 503) are stored as they are, not retried. Each try is its own line in the run log.
     Backfill isn't retried (it's run by hand).
   - **Backfill:** `events_weather.py backfill START END` (Seattle dates, inclusive) stores

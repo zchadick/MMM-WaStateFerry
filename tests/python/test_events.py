@@ -260,16 +260,34 @@ class WeatherTest(unittest.TestCase):
         self.assertEqual(len(urls), 1 + 4 + 1)
         self.assertEqual(pauses, [30, 60, 120])  # no pause after the last try
 
-    def test_a_normal_run_waits_four_minutes_before_any_request_and_stamps_rows_after_the_wait(self):
-        events = []
+    def test_a_normal_run_waits_a_random_time_before_any_request_and_stamps_rows_after_the_wait(self):
+        events, ranges = [], []
         fetch = weather_fetch(events)
-        later = NOW + datetime.timedelta(minutes=4)
+        later = NOW + datetime.timedelta(minutes=11)
         conn = FakeConnection()
-        with mock.patch.object(events_common, "utc_now", lambda: later):
+        with mock.patch.object(events_common, "utc_now", lambda: later), \
+             mock.patch.object(events_weather.random, "randint", lambda a, b: ranges.append((a, b)) or 654):
             events_weather.collect(SETTINGS, conn, fetch=fetch, sleep=lambda s: events.append(("sleep", s)))
-        self.assertEqual(events[0], ("sleep", 240))
+        self.assertEqual(ranges, [(480, 840)])  # 8 to 14 minutes
+        self.assertEqual(events[0], ("sleep", 654))
         self.assertEqual(len(events), 1 + 3)  # the wait, then WSDOT and two Open-Meteo requests
         self.assertEqual([r[0] for r in conn.inserted], [later, later])
+
+    def test_the_random_wait_varies_and_stays_in_range(self):
+        waits = []
+        for _ in range(200):
+            events_weather.collect(SETTINGS, FakeConnection(), fetch=weather_fetch([]), now=NOW, sleep=waits.append)
+        self.assertTrue(all(480 <= w <= 840 for w in waits))
+        self.assertGreater(len(set(waits)), 50)
+
+    def test_a_whole_run_fits_inside_the_30_minute_schedule_in_the_worst_case(self):
+        # Every request before the weather wait times out (bulletins 3, traffic 2, WSDOT
+        # coordinates 1), the longest wait, then every Open-Meteo try times out at both terminals.
+        before = 6 * events_common.HTTP_TIMEOUT_S
+        tries = len(events_weather.RETRY_PAUSES_S) + 1
+        weather = 2 * (tries * events_weather.CURRENT_TIMEOUT_S + sum(events_weather.RETRY_PAUSES_S))
+        worst = before + events_weather.START_DELAY_RANGE_S[1] + weather
+        self.assertLess(worst, 27 * 60)  # with room to spare before the next run at +30 min
 
     def test_an_http_error_is_not_retried(self):
         urls, pauses = [], []

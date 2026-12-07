@@ -102,3 +102,142 @@ Broad strokes; the build was done once on a desktop machine, not on the mirror.
 
 After replacing the data, **change `DATA_VERSION` in `map/mapBuilder.js`** so maps cached from the
 old data are rebuilt.
+
+# Route tracks
+
+`route_tracks/` holds the path ferries actually take between two terminals, one file per
+direction of travel, built from logged vessel positions (not from NOAA charts). Each point on a
+track also says how far along the route it is, both by distance and by crossing time.
+
+> **NOT FOR NAVIGATION** either: these are averages of past positions, drawn for a wall display.
+
+## Files
+
+One GeoJSON file per direction, named `<fromTerminalId>-<toTerminalId>.geojson` with WSF terminal
+IDs (the IDs the WSDOT API uses, e.g. `7-3.geojson` is Seattle to Bainbridge Island and
+`3-7.geojson` the way back). Each file is a FeatureCollection with one feature: a `LineString`
+(WGS84 longitude/latitude) from the departing terminal to the arriving terminal, a point about every
+100 m. The lists in `properties` line up with the coordinates: entry *i* belongs to point *i*.
+
+| Property | Contents |
+|---|---|
+| `fromTerminalId`, `fromTerminalName` | Departing terminal |
+| `toTerminalId`, `toTerminalName` | Arriving terminal |
+| `distanceFraction` | Each point's distance along the track from the departing terminal, as a share of the track's length (0 to 1) |
+| `timeFraction` | Typical share of the crossing time that has passed when a vessel is at that point (0 to 1, never decreasing) |
+| `totalDistanceMeters` | Length of the track |
+| `typicalDurationSeconds` | Median expected crossing time (departure to the last ETA before docking) of the crossings used |
+| `crossingCount` | Number of crossings the track was built from |
+| `longCrossingsRemoved` | Number of unusually long crossings left out (step 3 below) |
+| `positionCount` | Number of logged positions the track was built from |
+| `sourceDateRange` | First and last departure date (UTC) of those crossings |
+| `generatedAt` | When the file was built (UTC) |
+
+Example (shortened):
+
+```json
+{"type": "FeatureCollection", "features": [{"type": "Feature",
+  "geometry": {"type": "LineString", "coordinates": [[-122.509107, 47.622425], [-122.507788, 47.62229], ...]},
+  "properties": {"fromTerminalId": 3, "fromTerminalName": "Bainbridge Island",
+    "toTerminalId": 7, "toTerminalName": "Seattle",
+    "distanceFraction": [0, 0.0072, ...], "timeFraction": [0, 0.0167, ...],
+    "totalDistanceMeters": 13806, "typicalDurationSeconds": 1919, "crossingCount": 1045,
+    "longCrossingsRemoved": 3, ...}}]}
+```
+
+## How the tracks are built
+
+`map/build_route_tracks.py` (Python 3.9+, standard library only) reads a CSV of vessel positions and
+writes the files. It doesn't connect to anything; where the positions come from is up to you.
+
+1. **Terminals:** each terminal's point is the median position of vessels at the dock there.
+2. **Crossings:** a crossing is a vessel's run of under-way positions with the same departing
+   terminal, arriving terminal and departure time. It is kept only if the vessel is next seen at
+   the dock at the arriving terminal (so diverted runs and gaps in the data are left out) and it has
+   an ETA. Its expected duration is the last ETA reported before docking minus the departure time.
+   There is no minimum number of crossings per direction.
+3. **Unusually long crossings are left out:** those expected to take more than 1.5 times the
+   direction's median expected duration (exactly 1.5 times is kept). At most 10% of a direction's
+   crossings (rounded down) are left out, the longest first. Both limits are set at the top of the
+   script (`LONG_CROSSING_RATIO`, `LONG_CROSSING_MAX_SHARE`).
+4. **Time share of each position:** time since departure divided by the expected duration (capped
+   at 0 to 1).
+5. **The line:** a first guess from the crossings' own paths (each crossing's path is marked at 100
+   equal shares of its length, and the guess at each share is the geometric median of the marks),
+   then a few rounds of moving the line sideways onto the middle of the cloud of positions (each
+   track point moves by the median sideways distance of the positions within 300 m along the line
+   and 400 m to the side, smoothed), then resampled to a point every 100 m. Both ends sit on the
+   terminals.
+6. **`distanceFraction`:** distance along the line divided by its length.
+7. **`timeFraction`:** each position is matched to its nearest track point; each track point gets
+   the mean time share of its positions; the result is made never-decreasing (the closest such
+   sequence, weighted by the number of positions), points with no positions are interpolated, and
+   the ends are set to 0 and 1.
+
+## Input
+
+A CSV file with a header row. One row per vessel position; repeated rows (same vessel and time)
+are ignored, so overlapping exports are fine.
+
+| Column | Contents |
+|---|---|
+| `vessel_id` | Vessel ID |
+| `timestamp` | Time of the position |
+| `lat`, `lon` | Position |
+| `departing_terminal_id`, `arriving_terminal_id` | Terminal IDs (empty when the vessel has none) |
+| `departing_terminal_name`, `arriving_terminal_name` | Optional: terminal names, copied into the files |
+| `at_dock` | `true` / `false` |
+| `in_service` | Optional: rows with `false` are skipped |
+| `left_dock` | Departure time of the current crossing (empty at the dock) |
+| `eta` | Estimated arrival time (empty if none) |
+
+Times are ISO 8601 (`2026-12-07T16:01:10Z`, or with an offset) or the WSF API's own form
+(`/Date(1796657777000-0800)/`). The values are the fields of the same names in the WSDOT
+Vessels API (`/vessels/rest/vessellocations`): `VesselID`, `TimeStamp`, `Latitude`, `Longitude`,
+`DepartingTerminalID`, `ArrivingTerminalID`, `DepartingTerminalName`, `ArrivingTerminalName`,
+`AtDock`, `InService`, `LeftDock`, `Eta`.
+
+## Rebuilding
+
+Rebuild whenever there is more data or the routes may have shifted. Every file is rewritten from
+the input; a file for a direction no longer in the input is left as it is.
+
+1. Export the positions to a CSV file as above.
+2. From the module directory: `python3 map/build_route_tracks.py <positions.csv> map_data/route_tracks`.
+   It prints each direction's crossings (and how many long ones were left out), length and typical time (about a minute for ~250,000
+   positions).
+3. Check the tracks on a map before committing them (e.g. drop a file onto geojson.io).
+
+**If you use the module's database logging** (the `predictionDb` option), every logged
+`vessellocations` response holds the whole fleet's positions. This query (MariaDB 10.6 or later),
+run in the logging database, returns the input columns; save its result as CSV with a header row:
+
+```sql
+SELECT j.vessel_id, j.timestamp, j.lat, j.lon,
+       j.departing_terminal_id, j.departing_terminal_name,
+       j.arriving_terminal_id, j.arriving_terminal_name,
+       j.at_dock, j.in_service, j.left_dock, j.eta
+FROM api_snapshots s,
+JSON_TABLE(s.body, '$[*]' COLUMNS(
+  vessel_id INT PATH '$.VesselID', timestamp VARCHAR(40) PATH '$.TimeStamp',
+  lat DOUBLE PATH '$.Latitude', lon DOUBLE PATH '$.Longitude',
+  departing_terminal_id INT PATH '$.DepartingTerminalID',
+  departing_terminal_name VARCHAR(80) PATH '$.DepartingTerminalName',
+  arriving_terminal_id INT PATH '$.ArrivingTerminalID',
+  arriving_terminal_name VARCHAR(80) PATH '$.ArrivingTerminalName',
+  at_dock VARCHAR(8) PATH '$.AtDock', in_service VARCHAR(8) PATH '$.InService',
+  left_dock VARCHAR(40) PATH '$.LeftDock', eta VARCHAR(40) PATH '$.Eta')) j
+WHERE s.endpoint = 'vessellocations' AND s.http_status = 200;
+```
+
+## Limitations
+
+- **Positions are logged every few minutes** (each refresh), so a single crossing has only a few
+  points; the tracks come from many crossings together. Directions with few crossings are rougher.
+- **ETAs are WSF's estimates.** Crossings with a far too long ETA are mostly left out (step 3);
+  one with a too-short ETA still counts (its positions get time shares near 1). With many
+  crossings per direction, one has little effect.
+- **Where vessels take different paths** (e.g. around different sides of an island), the track
+  follows the main one, or runs between them if they are close.
+- **Multi-stop runs** count only as the legs WSF reports (e.g. Fauntleroy–Vashon and
+  Vashon–Southworth); a short stop missed between two logged positions drops that crossing.

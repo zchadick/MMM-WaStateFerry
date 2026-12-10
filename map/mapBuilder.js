@@ -19,6 +19,9 @@ const MAX_ASPECT = 5;
 const MIN_ASPECT = 1 / 5;
 
 const MAX_WIDTH = 2000;
+// Route lanes (map.lanes): each lane's height in px; they take it from the map (trimmed top and bottom)
+const LANE_HEIGHT = 52;
+const MIN_MAP_HEIGHT_WITH_LANES = 40;
 const DETAIL_LEVELS = ["auto", "low", "medium", "high"];
 const DEPTH_LAYERS = ["depth_30ft", "depth_60ft", "depth_120ft", "depth_180ft", "depth_300ft", "depth_600ft"];
 const CACHE_KEEP = 5;
@@ -79,6 +82,14 @@ function validateMapConfig(config) {
     if (!isNumber(widths[name]) || widths[name] < 0 || widths[name] > 10) errors.push(`map.lineWidths.${name} must be a number from 0 to 10`);
   }
 
+  if (config.mapLanes !== undefined && typeof config.mapLanes !== "boolean") errors.push("map.lanes must be true or false");
+  if (errors.length === 0 && config.mapLanes === true) {
+    const { height } = computeView({ ...config, mapLanes: false });
+    if (height - 2 * LANE_HEIGHT < MIN_MAP_HEIGHT_WITH_LANES) {
+      errors.push(`map area is too short for the route lanes (they take ${2 * LANE_HEIGHT} px of its ${height} px height): make it taller, or set map.lanes to false`);
+    }
+  }
+
   if (!isNumber(config.mapEdgeFade) || config.mapEdgeFade < 0 || config.mapEdgeFade > 0.5) {
     errors.push("map.edgeFade must be a number from 0 to 0.5");
   }
@@ -129,7 +140,13 @@ function computeView(config) {
   const autoLevel = metresPerPixel < 15 ? "high" : metresPerPixel < 60 ? "medium" : "low";
   const level = config.mapDetail === "auto" ? autoLevel : config.mapDetail;
 
-  return { west, north, east, south, width, height, k, scale, level, metresPerPixel };
+  // Route lanes fit inside the configured size: the map image gives up LANE_HEIGHT at the top and bottom
+  // (same scale and width; the area is trimmed equally, so the projection's mid-latitude is unchanged)
+  if (config.mapLanes === true) {
+    const trim = LANE_HEIGHT / scale;
+    return { west, north: north - trim, east, south: south + trim, width, height: height - 2 * LANE_HEIGHT, laneHeight: LANE_HEIGHT, k, scale, level, metresPerPixel };
+  }
+  return { west, north, east, south, width, height, laneHeight: 0, k, scale, level, metresPerPixel };
 }
 
 // Everything that changes the picture goes into the cache file name
@@ -223,6 +240,7 @@ module.exports = {
   MIN_ASPECT,
   DEPTH_LAYERS,
   MARKER_COLORS,
+  LANE_HEIGHT,
   validateMapConfig,
   computeView,
   cacheKey,

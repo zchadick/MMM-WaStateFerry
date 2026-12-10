@@ -19,6 +19,7 @@ Module.register("MMM-WaStateFerry", {
             width: 400,
             detail: "auto", // "auto" | "low" | "medium" | "high"
             edgeFade: 0.04, // share of each side faded to black; 0 = off
+            lanes: true, // route lanes: outbound above the map, inbound below, inside the map's size (see the README)
             layers: { depth: true, contours: true, coastline: true },
             colors: {
                 land: "#333333",
@@ -136,7 +137,8 @@ Module.register("MMM-WaStateFerry", {
 
     getTemplateData () {
         if (this.config.type === "map") {
-            return { map: this.map, edgeFadePercent: Math.round(this.config.map.edgeFade * 1000) / 10, markersHtml: this.markersHtml() };
+            return { map: this.map, edgeFadePercent: Math.round(this.config.map.edgeFade * 1000) / 10, markersHtml: this.markersHtml(),
+                outboundHtml: this.laneHtml("outbound"), inboundHtml: this.laneHtml("inbound") };
         }
 
 
@@ -210,6 +212,11 @@ Module.register("MMM-WaStateFerry", {
 
     getStyles () {
         return ["MMM-WaStateFerry.css"];
+    },
+
+    // Route lanes: the same lane math as the helper (map/laneMath.js, global WaStateFerryLaneMath)
+    getScripts () {
+        return [this.file("map/laneMath.js")];
     },
 
     socketNotificationReceived (notification, payload) {
@@ -295,7 +302,8 @@ Module.register("MMM-WaStateFerry", {
             mapMarkerSize: map.markers.size,
             mapLabelSize: map.markers.labelSize,
             mapMarkerColors: map.markers.colors,
-            mapIcons: map.markers.icons
+            mapIcons: map.markers.icons,
+            mapLanes: map.lanes
         });
     },
 
@@ -305,12 +313,15 @@ Module.register("MMM-WaStateFerry", {
         if (notification === "MAP_POSITIONS") {
             this.positions = payload;
             this.renderMarkers();
+            this.renderLanes();
             return;
         }
         if (payload.identifier !== this.identifier) return;
         if (notification === "MAP_READY") {
-            this.map = { status: "ready", src: this.file(`map_cache/${payload.file}`), width: payload.width, height: payload.height, view: payload.view };
+            this.map = { status: "ready", src: this.file(`map_cache/${payload.file}`), width: payload.width, height: payload.height,
+                laneHeight: payload.laneHeight || 0, view: payload.view };
             this.updateDom(this.config.display.animationSpeed);
+            this.startLaneTimer();
         } else if (notification === "MAP_ERROR") {
             this.map = { status: "error", errors: payload.errors };
             this.updateDom(this.config.display.animationSpeed);
@@ -321,6 +332,104 @@ Module.register("MMM-WaStateFerry", {
     renderMarkers () {
         const overlay = document.querySelector(`#${this.identifier} .MMM-WaStateFerry-map-markers`);
         if (overlay) overlay.innerHTML = this.markersHtml();
+    },
+
+    // Route lanes: crossing boats move on every laneTickMs between fetches (lanes only; the markers stay put)
+    laneTickMs: 15 * 1000,
+
+    startLaneTimer () {
+        if (this.laneTimer || !this.map || !this.map.laneHeight) return;
+        this.laneTimer = setInterval(() => this.renderLanes(), this.laneTickMs);
+    },
+
+    stopLaneTimer () {
+        clearInterval(this.laneTimer);
+        this.laneTimer = null;
+    },
+
+    // MagicMirror hides and shows modules (e.g. other pages): no lane updates while hidden
+    suspend () {
+        this.stopLaneTimer();
+    },
+
+    resume () {
+        this.startLaneTimer();
+        this.renderLanes();
+    },
+
+    // Update only the two lanes, like the marker overlay
+    renderLanes () {
+        for (const name of ["outbound", "inbound"]) {
+            const element = document.querySelector(`#${this.identifier} .MMM-WaStateFerry-lane.${name}`);
+            if (element) element.innerHTML = this.laneHtml(name);
+        }
+    },
+
+    // HTML for one lane (see the README, "Route lanes"). The departing terminal is always on the left:
+    // outbound runs left to right, inbound right to left. Share 0 is the origin's dock point and 1.0 the
+    // arrival's, each laneDockInset px inside its terminal's square.
+    laneSquareInset: 24, // terminal square centers, px from each side
+    laneDockInset: 28,
+    laneHtml (name, now = Date.now()) {
+        if (!this.map || this.map.status !== "ready" || !this.map.laneHeight || !this.positions || !this.positions.lanes) return "";
+        const lane = this.positions.lanes[name];
+        if (!lane) return "";
+        const { colors, icons } = this.config.map.markers;
+        const escape = text => String(text).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c]);
+        const outbound = name === "outbound";
+        const width = this.map.width;
+        const left = this.laneSquareInset, right = width - this.laneSquareInset;
+        const lineStart = left + 7, lineEnd = right - 7; // the line runs between the squares' edges
+        const dockStart = left + this.laneDockInset, dockEnd = right - this.laneDockInset;
+        const xAt = share => outbound ? dockStart + share * (dockEnd - dockStart) : dockEnd - share * (dockEnd - dockStart);
+        const laneColor = outbound ? colors.toArriving : colors.toDeparting;
+        const terminalColor = end => end.kind === "departing" ? colors.departingTerminal : end.kind === "arriving" ? colors.arrivingTerminal : colors.otherTerminal;
+
+        // Each boat's share: crossing boats move on from their fix; arrived ones sit at 1.0, the others at their origin
+        const math = typeof WaStateFerryLaneMath !== "undefined" ? WaStateFerryLaneMath : null;
+        const boats = (lane.boats || []).map(b => ({
+            ...b,
+            share: b.state === "arrived" ? 1 : b.state === "crossing" && b.fix && math ? math.shareNow(lane.table, b.fix, now) : 0
+        }));
+        const moving = boats.filter(b => b.state === "crossing" || b.state === "arrived");
+        const lead = moving.length ? Math.max(...moving.map(b => b.share)) : 0;
+
+        const parts = [`<div class="lane-line remaining" style="left: ${lineStart}px; width: ${lineEnd - lineStart}px;"></div>`];
+        if (lead > 0) {
+            const leadX = lead >= 1 ? (outbound ? lineEnd : lineStart) : xAt(lead);
+            const [a, b] = outbound ? [lineStart, leadX] : [leadX, lineEnd];
+            parts.push(`<div class="lane-line traveled" style="left: ${a.toFixed(1)}px; width: ${(b - a).toFixed(1)}px; border-color: ${laneColor};"></div>`);
+        }
+
+        // Terminals: abbreviation above the square, its time below, both aligned to the outer edge
+        const time = t => lane.unavailable ? "<span class=\"na\">N/A</span>"
+            : t ? `<span class="${t.actual ? "actual" : "estimated"}">${this.formatTime(t.ms)} <span class="tag">(${t.actual ? "actual" : "estimated"})</span></span>` : "";
+        const times = lane.times || {};
+        const [leftEnd, rightEnd] = outbound ? [lane.from, lane.to] : [lane.to, lane.from];
+        const [leftTime, rightTime] = outbound ? [times.from, times.to] : [times.to, times.from];
+        const terminal = (end, side, t) => `<div class="lane-terminal ${side}" style="color: ${terminalColor(end)};">`
+            + `<div class="lane-abbr">${escape(end.abbr || "")}</div><i class="fa-solid ${icons.terminal}"></i>`
+            + `<div class="lane-time">${time(t)}</div></div>`;
+        parts.push(terminal(leftEnd, "left", leftTime), terminal(rightEnd, "right", rightTime));
+
+        // Boats: name above the icon. Crossing: arrow along the lane (the icon points north-east). At a dock: a
+        // light anchor; one waiting at its origin gets a small mark showing the way it will go; not here yet: dimmed.
+        for (const b of boats) {
+            const x = xAt(b.share);
+            const waiting = b.state === "docked" || b.state === "notHere";
+            if (waiting) {
+                parts.push(`<div class="lane-direction ${outbound ? "right" : "left"}${b.state === "notHere" ? " not-here" : ""}" `
+                    + `style="left: ${(x + (outbound ? 15 : -15)).toFixed(1)}px;"></div>`);
+            }
+            const crossing = b.state === "crossing";
+            const icon = crossing ? `<i class="fa-solid ${icons.underway}" style="color: ${laneColor}; transform: rotate(${outbound ? 45 : 225}deg);"></i>`
+                : `<i class="fa-solid ${icons.docked}"></i>`;
+            parts.push(`<div class="lane-boat state-${b.state}" style="left: ${x.toFixed(1)}px;">`
+                + `<div class="lane-boat-name">${escape(b.abbr || "")}</div>${icon}</div>`);
+        }
+
+        parts.push(`<div class="lane-label">${outbound ? "OUTBOUND" : "INBOUND"}</div>`);
+        return parts.join("");
     },
 
     // HTML for ferry and terminal markers, placed with the same projection the map SVG was drawn with

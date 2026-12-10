@@ -20,7 +20,8 @@ data, drive-up vehicle space, cancellations, and the vessel on each sailing.
 - Refreshes in the background without the display flickering, plus extra refreshes one minute
   before each departure (scheduled and estimated) to catch the latest status and space count.
 - All times are shown in Seattle (Pacific) time, whatever the mirror's own time zone.
-- Optional **map view** of Puget Sound (land, water, and depth bands from NOAA charts).
+- Optional **map view** of Puget Sound (land, water, and depth bands from NOAA charts), with
+  **route lanes** showing where the boats on your route are between their terminals.
 - Optional: log raw WSF API data to a **MariaDB** database for your own analysis.
 
 ## Installation
@@ -130,11 +131,12 @@ don't change.
     config: {
         type: "map",
         map: {
-            upperLeft: { lat: 47.73102, lon: -122.61430 },   // required, no default
-            lowerRight: { lat: 47.56501, lon: -122.29558 },  // required, no default
+            upperLeft: { lat: 47.75825, lon: -122.61430 },   // required, no default
+            lowerRight: { lat: 47.53778, lon: -122.29558 },  // required, no default
             width: 410,                                      // default 400
             detail: "auto",
             edgeFade: 0.04,
+            lanes: true,
             layers: { depth: true, contours: true, coastline: true },
             colors: {
                 land: "#333333",
@@ -241,6 +243,58 @@ only when map settings change; the markers update with each data refresh.
 - You can show **several maps** at once (for example a close-up and an overview).
 - Requires `npm install` in the module folder.
 
+### Route lanes
+
+Above and below the map, two straight lines show where the boats on your route are between
+their terminals. They're on by default (`map.lanes`).
+
+- **Outbound** (above the map): your departing terminal on the left, your arriving terminal
+  on the right. It shows every boat crossing that way, plus the next boat to leave your
+  departing terminal: docked there, or dimmed if it hasn't arrived yet.
+- **Inbound** (below the map): boats heading to your departing terminal whose next sailing
+  from there goes to your arriving terminal ("the boat I might leave on: when will it get
+  here?"). Its right end is where that boat is really coming from, which on a triangle route
+  (e.g. Fauntleroy, Vashon, Southworth) isn't always your arriving terminal. Your departing
+  terminal is always on the left.
+- **Boats** use the map's icons and colors, with the vessel's abbreviation above: an arrow
+  while crossing, a light grey anchor at a dock. A boat waiting to leave has a small triangle
+  beside it pointing the way it will go. A boat that has just arrived stays at the end of its
+  lane for 5 minutes, and at the same time shows as the next boat on the other lane.
+- **The line** fills in, in the boat's color, up to the boat furthest along.
+- **Times** for the boat furthest along: below its origin terminal the departure, below the
+  other end the arrival, each marked `(actual)` (upright) or `(estimated)` (italic, grey).
+  Before a boat leaves, its estimated arrival is its estimated departure plus the route's
+  typical crossing time.
+- **Terminals** show WSF's abbreviations (e.g. `BBI` Bainbridge Island, `P52` Seattle).
+- Between data refreshes, crossing boats move along every 15 seconds, based on how far they
+  were and how long the crossing is expected to take. They can jump (even backwards) when the
+  next refresh disagrees, and the lanes and the map markers can differ by up to one refresh.
+- If a refresh fails, the lanes show the terminals with `N/A` for the times.
+
+**The lanes fit inside the map's size.** Each lane takes 52 px of the map's height, so with
+lanes on the map image covers a little less from north to south (the same width and scale,
+trimmed equally top and bottom). To keep the area you had, move `upperLeft.lat` north and
+`lowerRight.lat` south by 52 px each (the map's height in px ÷ its latitude span gives px per
+degree). An area too short to leave at least 40 px of map is reported on screen; make it
+taller or set `lanes: false`.
+
+**Extra data:** with lanes on, each refresh also fetches today's schedule for the route's
+other legs (one more on a two-terminal route, up to three on a triangle). Once a day it asks
+WSDOT which terminals your departing terminal serves, and after a leg's last sailing of the
+day, tomorrow's schedule for it. These are never written to the database.
+
+**Lanes limitations:**
+- Boats are placed by snapping their reported position to the route's typical track
+  (`map_data/route_tracks`). A boat off the usual path (rerouted, or where WSF's reported leg
+  doesn't match the path it takes) can show in the wrong spot. On Bainbridge Island ↔ Seattle
+  under 1% of positions are more than 800 m off the track; the San Juan inter-island legs are
+  much worse. A leg without a track uses elapsed time instead.
+- On triangle routes, a sailing that goes "via" another terminal first counts only once its
+  next stop is your terminal.
+- A boat's actual arrival time is when the module first sees it docked, so it can be up to one
+  refresh late.
+- If the very first refresh after a restart fails, the lanes stay empty until one works.
+
 ### Map options
 
 All inside the entry's `map` group:
@@ -251,7 +305,8 @@ All inside the entry's `map` group:
 | `lowerRight` | **Required.** Lower-right (south-east) corner. | *(none)* |
 | `width` | Map width in pixels (1–2000). The height follows the area's shape. | `400` |
 | `detail` | `"auto"`, `"low"`, `"medium"`, or `"high"`. `"auto"` picks from the map's scale. | `"auto"` |
-| `edgeFade` | Share of each side that fades to black (`0` to `0.5`; `0` turns it off). | `0.04` |
+| `edgeFade` | Share of each side that fades to black (`0` to `0.5`; `0` turns it off). The lanes don't fade. | `0.04` |
+| `lanes` | Route lanes above and below the map (`true` or `false`); see "Route lanes". They take 52 px each from the map's height. | `true` |
 | `layers` | `{ depth, contours, coastline }`, each `true` or `false`. | all `true` |
 | `colors` | `land`, `water`, `contour`, `coastline`, and `depth` (six colors, 30 ft to 600 ft). | dark grey land, blue water darkening with depth |
 | `lineWidths` | `{ coastline, contour }` in pixels. | `{ coastline: 1, contour: 0.5 }` |

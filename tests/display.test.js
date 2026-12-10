@@ -101,7 +101,7 @@ test("a map page only accepts its own map replies and shows errors", () => {
 
   const view = { west: -122.6143, north: 47.73803, east: -122.29558, south: 47.57325, k: 0.674, scale: 2032, width: 400, height: 307 };
   m.socketNotificationReceived("MAP_READY", { identifier: "module_9_MMM-WaStateFerry", file: "0123456789abcdef.svg", width: 400, height: 307, view });
-  assert.deepStrictEqual(m.map, { status: "ready", src: "modules/MMM-WaStateFerry/map_cache/0123456789abcdef.svg", width: 400, height: 307, view });
+  assert.deepStrictEqual(m.map, { status: "ready", src: "modules/MMM-WaStateFerry/map_cache/0123456789abcdef.svg", width: 400, height: 307, laneHeight: 0, view });
 
   m.socketNotificationReceived("MAP_ERROR", { identifier: "module_9_MMM-WaStateFerry", errors: ["mapWidth must be a whole number"] });
   assert.deepStrictEqual(m.map, { status: "error", errors: ["mapWidth must be a whole number"] });
@@ -282,4 +282,31 @@ test("template: the title icon gets the DB-problem class", { skip: !nunjucks && 
   assert.match(render(templateData({ dbProblem: true })), /ferry-icon normal db-problem/);
   assert.doesNotMatch(render(templateData({})), /db-problem/);
   assert.match(render(templateData({ loaded: false, sailings: [] })), /Loading ferry schedule/);
+});
+
+// ---- Route lanes (map.lanes) ----
+
+test("a map entry sends map.lanes as mapLanes, on by default", () => {
+  const area = { upperLeft: { lat: 47.7, lon: -122.6 }, lowerRight: { lat: 47.6, lon: -122.4 } };
+  assert.strictEqual(definition.defaults.map.lanes, true);
+  assert.strictEqual(registered({ type: "map", map: area }).sent[0].payload.mapLanes, true);
+  assert.strictEqual(registered({ type: "map", map: { ...area, lanes: false } }).sent[0].payload.mapLanes, false);
+});
+
+const renderMap = data => new nunjucks.Environment(new nunjucks.FileSystemLoader(path.resolve(__dirname, ".."))).render("MMM-WaStateFerry-map.njk", data);
+const mapData = laneHeight => ({ map: { status: "ready", src: "x.svg", width: 400, height: 203, laneHeight }, edgeFadePercent: 4,
+  markersHtml: "", outboundHtml: "<b>OUT</b>", inboundHtml: "<b>IN</b>" });
+
+test("map template: lanes above and below the map, outside the faded container", { skip: !nunjucks && "MagicMirror's nunjucks not found" }, () => {
+  const html = renderMap(mapData(52));
+  const order = ["MMM-WaStateFerry-lane outbound", "MMM-WaStateFerry-map edge-fade", "MMM-WaStateFerry-lane inbound"].map(s => html.indexOf(s));
+  assert.ok(order.every(i => i >= 0) && order[0] < order[1] && order[1] < order[2], order.join());
+  assert.match(html, /lane outbound" style="width: 400px; height: 52px;"><b>OUT<\/b>/);
+  // The faded container closes before the inbound lane starts
+  const faded = html.slice(order[1], order[2]);
+  assert.strictEqual((faded.match(/<div/g) || []).length, (faded.match(/<\/div>/g) || []).length);
+});
+
+test("map template: no lanes when the lane height is 0", { skip: !nunjucks && "MagicMirror's nunjucks not found" }, () => {
+  assert.doesNotMatch(renderMap(mapData(0)), /MMM-WaStateFerry-lane/);
 });

@@ -137,7 +137,16 @@ Automated (`tests/`), from the module directory: `node --test` (or `npm test`).
   smoke test on the real `map_data/low`.
 - `mapMarkers.test.js`: vessel states and filtering, reference data (load, failure, daily
   refresh), `MAP_POSITIONS` messages, and the page's marker HTML (projection, rotation, icons,
-  colors, sizes, escaping, overlay-only updates).
+  colors, sizes, escaping, overlay-only updates), plus the page's lane HTML (positions, fill,
+  direction mark, dimming, times, `N/A`, escaping), the 15 s movement and its cap, lanes-only
+  updates, and the timer stopping on suspend.
+- `routeTracks.test.js`, `legSchedules.test.js`, `laneData.test.js`: the route lanes' parts
+  (track parsing and snapping; the leg schedule calls, tomorrow's schedule, terminal mates and
+  failures; which boats show on each lane, their states and times, for every mockup scene plus
+  triangle, via, canceled, out-of-service, overnight, hold, late-boat, feed-failure and empty
+  cases). `fetching.test.js` covers the helper wiring (lanes in `MAP_POSITIONS`, leg calls never
+  logged, `N/A` lanes after a failed fetch, nothing extra with lanes off) and `display.test.js`
+  the `map.lanes` setting and the map template's lane placement.
 - `db.test.js`: connects to the configured DB and writes to a `TEMPORARY` test table;
   **skipped** (not failed) if any DB key is missing from config.js.
   `KEEP_TEST_TABLE=1 node --test` writes to a kept `test_api_snapshots_<timestamp>` table instead.
@@ -264,6 +273,53 @@ Reference only (not used by the module): `/terminals/rest/terminalbasics` (termi
 name; some names have trailing whitespace, e.g. `"Coupeville "`). 3 = Bainbridge Island,
 7 = Seattle.
 
+## API calls
+
+Every outside call the module and its collectors make, where it comes from, and how often
+(counts per day, default settings). Keep this list current when adding or changing a call,
+and note where calls could be cut.
+
+**Mirror (`node_helper.js`, one sailings entry):** a refresh every `display.updateInterval`
+(5 min) plus one a minute before each sailing from the departing terminal: ~310 refreshes/day.
+
+| Call (WSDOT) | Code | When | ~Calls/day | Logged |
+|---|---|---|---|---|
+| `scheduletoday/{dep}/{arr}` | `node_helper.js` `fetchSchedule` | every refresh | 310 | yes |
+| `vessellocations` (whole fleet) | same | every refresh | 310 | yes |
+| `terminalsailingspace/{dep}` | same | every refresh | 310 | yes |
+| `activeseasons` → `routes` → `schedroutes` → `sailings` | `sailings/timetable.js` | first fetch of each service day (retried hourly on failure) | 4 | `sailings` only |
+| `vesselbasics`, `terminallocations` | `map/referenceData.js` | at registration, then daily | 2 | no |
+| Route lanes: `scheduletoday` for the other legs (1 more on a two-terminal route, up to 3 on a triangle) | `map/legSchedules.js`, started by `fetchSchedule` alongside the three calls above | every refresh, while a map with `map.lanes` is registered | 310–930 | **no** |
+| Route lanes: `schedule/{tomorrow}/{from}/{to}` (per leg) | `map/legSchedules.js` | once a leg has no sailing left today (cached per date) | 1–4 | no |
+| Route lanes: `terminalmates/{date}/{dep}` | `map/legSchedules.js` | once per Seattle date (retried each refresh on failure) | 1 | no |
+
+The three per-refresh calls run in parallel (`Promise.all`). Map pages make no calls of their
+own. A development machine running MagicMirror with the same config makes the same calls again.
+
+**Collection/database server (`predictive_helpers/`, every 30 min, 48 runs/day):**
+
+| Call | Code | Per run | ~Calls/day |
+|---|---|---|---|
+| WSDOT `alerts` + `terminalbulletins/{id}` × 2 | `events_bulletins.py` | 3 | 144 |
+| WSDOT `terminallocations` | `events_weather.py` | 1 | 48 |
+| Open-Meteo current weather × 2 terminals | `events_weather.py` | 2 (+ up to 3 retries each) | 96+ |
+| Google Routes `computeRoutes` × 2 | `events_traffic.py` | 2, within the free-tier guards | ~84 |
+| Open-Meteo historical forecast | `events_weather.py backfill` | by hand only | — |
+
+**Where calls could be cut** (ideas, none done):
+- **Overnight refreshes:** between the last sailing (~1 AM) and the first (~4:45 AM) the mirror
+  still refreshes every 5 min (~45 refreshes × 3 calls, soon 4+) with nothing changing. Could
+  slow down while no sailing is due for hours.
+- **Space feed at night:** `terminalsailingspace` returns HTTP 400 for every request from about
+  midnight to 3 AM (see GPIO), ~36 failing calls/night. Could be skipped in that window
+  (but STATUS intentionally reports every space failure; changing that is the owner's call).
+- **Weather's `terminallocations`:** terminal coordinates almost never change, yet are fetched
+  every run (48/day). Could be cached (e.g. daily), keeping the per-run fetch as fallback.
+- **Lane legs:** on a triangle route, 3 extra calls each refresh; could be skipped
+  overnight like the above. Kept every refresh by choice (cancellations and swaps).
+- **Development runs:** a development MagicMirror duplicates the mirror's calls while running;
+  stop it when not testing.
+
 ## Architecture
 
 - `MMM-WaStateFerry.js`: browser side. Sends `REGISTER` **once** on start with its merged
@@ -293,8 +349,11 @@ name; some names have trailing whitespace, e.g. `"Coupeville "`). 3 = Bainbridge
   validates settings, computes the view, names cache files, and queues builds;
   `mapWorker.mjs` runs a build in a background thread (`worker_threads`); `renderSvg.mjs`
   draws the SVG; `referenceData.js` keeps vessel abbreviations and terminal locations;
-  `vesselPositions.js` turns the vessel feed into marker data. `map_data/`: the NOAA-derived
-  map data (see its README). `map_cache/`: generated SVGs (git-ignored).
+  `vesselPositions.js` turns the vessel feed into marker data. Route lanes: `routeTracks.js`
+  loads `map_data/route_tracks` and snaps positions to them, `legSchedules.js` fetches the other
+  legs' schedules, `laneData.js` decides what each lane shows, and `laneMath.js` (shared with
+  the page via `getScripts`) moves crossing boats between fetches. `map_data/`: the NOAA-derived
+  map data and route tracks (see its README). `map_cache/`: generated SVGs (git-ignored).
 - `gpio/`: optional LEDs and buttons. `gpioController.js` (Node) validates the settings and
   supervises one `gpio_helper.py` (Python, gpiozero) over stdin/stdout lines; node_helper.js
   tells it the STATUS mode and when refreshes start and finish, and gets button presses back.
@@ -397,6 +456,7 @@ log; defaults are merged per group, so partial settings keep the rest):
   upper-left corner and trimming the right or bottom.
 - `map.detail` (`auto` picks low/medium/high from metres per pixel), `map.layers` (depth,
   contours, coastline), `map.colors`, `map.lineWidths`, `map.edgeFade` (default 0.04 per side).
+- `map.lanes` (`true`/`false`, default `true`): route lanes; see "Route lanes" below.
 - `map.markers`: `size` (14), `labelSize` (11), `colors` (`otherBoat`, `dockedBoat`,
   `dockedBoatLabel`, `toDeparting`, `toArriving`, `departingTerminal`, `arrivingTerminal`,
   `otherTerminal`), `icons` (`underway`, `docked`, `terminal`: Font Awesome names).
@@ -415,7 +475,8 @@ newest 5 are kept. Colors are baked into the SVG (an `<img>` SVG can't use page 
 - Outside the data's coverage: black with light cross-hatching plus an "outside map
   coverage" label (left out when the area is too small for it).
 - Edge fade: all four edges fade **to black** via a CSS mask on the map container (so
-  markers fade too), never to the land color.
+  markers fade too), never to the land color. The route lanes sit outside that container and
+  don't fade.
 
 **Markers** (drawn by the page in an overlay over the image; only the overlay's HTML changes
 on updates, never the image; markers outside the map are skipped; names are HTML-escaped):
@@ -433,9 +494,9 @@ on updates, never the image; markers outside the map are skipped; names are HTML
 - Map pages register as **viewers**: they never set the route or start the fetch cycle. The
   sailings entry drives the one fetch cycle, and markers update whenever the list refreshes
   (no separate map timer or map-only fetches).
-- The helper replies to each map with `MAP_READY` (image file, size, and view bounds/scale,
-  so the page projects lat/lon exactly as the SVG was drawn), addressed by the page's
-  identifier, so several maps (different areas) can be on screen at once.
+- The helper replies to each map with `MAP_READY` (image file, size, lane height, and view
+  bounds/scale, so the page projects lat/lon exactly as the SVG was drawn), addressed by the
+  page's identifier, so several maps (different areas) can be on screen at once.
 - After each fetch, once a map is shown, the helper broadcasts `MAP_POSITIONS` (vessels and
   terminals, from `map/vesselPositions.js`) and keeps the latest for maps that register
   later; it re-sends when reference data arrives. The static map draws first; markers
@@ -444,8 +505,56 @@ on updates, never the image; markers outside the map are skipped; names are HTML
   helper logs once (about 60 s after a map registers with no sailings entry, since pages
   register in any order) that the map doesn't function without a sailings entry.
 
+### Route lanes
+
+Two straight lanes inside the map's configured size: **outbound** directly above the map image,
+**inbound** directly below (user-facing description and limitations in README.md "Route lanes").
+
+- **Size:** `LANE_HEIGHT` (52 px) each, taken from the map's height: `computeView` trims the area
+  equally at top and bottom (same scale, width, and mid-latitude) and returns the image height
+  plus `laneHeight`; the cache key follows the trimmed area. With lanes on, at least
+  `MIN_MAP_HEIGHT_WITH_LANES` (40 px) of map must remain, else a validation error. Lanes off =
+  exactly the map as before.
+- **Which boats** (`map/laneData.js`): outbound = configured departing → arriving, always: every
+  boat crossing that leg, arrived boats within `ARRIVAL_HOLD_MS` (5 min), and the next boat to
+  leave the departing terminal (docked there, or `notHere`, dimmed, only while the lane is
+  otherwise empty). Inbound = boats heading to the departing terminal whose next departure from
+  there goes to the arriving terminal, crossing or docked at their origin as next to leave; its
+  far end is their real origin (first to arrive wins on triangle routes; empty lane → the
+  arriving terminal). The departing terminal is always on the left. An arrived boat shows on
+  both lanes during its hold. "Next" comes from the schedules: the feed's `ScheduledDeparture`
+  for a docked boat unless stale (`STALE_FEED_SAILING_MS`), removed or canceled, else the leg
+  schedules (`LATE_DEPARTURE_MS` grace); multi-stop sailings prefer non-"via" entries. Canceled
+  sailings (removed or `IsCancelled`) and out-of-service boats never show.
+- **Position:** each crossing boat is snapped to its leg's track (nearest segment point) → a
+  **fix**: time share there, the position's time, and the expected duration (ETA − `LeftDock`,
+  else the track's `typicalDurationSeconds`). The page moves it every `laneTickMs` (15 s): time
+  share = fix + elapsed ÷ expected, capped at 1.0, converted to a distance share via the track's
+  table (`laneMath.js`). Share 0 = the origin dock point and 1.0 = the arrival dock point,
+  `laneDockInset` (28 px) inside the terminal squares. A leg without a track uses a straight
+  table and elapsed time. Docked boats don't move.
+- **Times** (the lead boat: arrived, then crossing furthest along, then waiting): crossing →
+  actual `LeftDock` and the ETA (or `LeftDock` + expected) as estimated; waiting → estimated
+  departure (scheduled + the vessel's delay from `sailings/delays.js`, or now if docked and late)
+  and estimated arrival = that + typical crossing time; arrived → both actual. Arrival time =
+  the `TimeStamp` of the first fetch that sees the boat docked at its destination
+  (`createLaneState`, in memory).
+- **Data:** `map/legSchedules.js` runs in parallel with each refresh's three calls, only while a
+  map has registered with lanes on; the main leg reuses the refresh's own `scheduletoday`. Never
+  logged to the DB. Pages register in any order, so a map that asks for lanes after a fetch (or
+  during one) gets them right away from that fetch's data plus the other legs' schedules
+  (`lanesFromLatest`: no extra refresh, nothing logged), not at the next refresh. A failed fetch gives `unavailableLanes` (terminals, `N/A` times); the lanes
+  ride in `MAP_POSITIONS` (`lanes: { outbound, inbound }`).
+- **Page:** `laneHtml(name)` builds each lane; `renderLanes()` replaces only the lanes' content
+  (no `updateDom`), on `MAP_POSITIONS` and every tick. The timer stops on `suspend()` and
+  restarts on `resume()`. Styles follow the agreed mockup: terminal abbreviation above its
+  square and times below, outer-aligned; boat names above icons; docked anchors `#ccc`; fill at
+  45% opacity in the lane's color (`toArriving` outbound, `toDeparting` inbound); a small
+  direction triangle beside a boat waiting at its origin; `OUTBOUND`/`INBOUND` centered below
+  the line.
+
 **Example map area** used in the README and for testing (not a default): upper-left
-47.73803, −122.61430; lower-right 47.57325, −122.29558 (400 × 307 px at `map.width` 400).
+47.73803, −122.61430; lower-right 47.57325, −122.29558 (400 × 307 px at `map.width` 400; with lanes on, a 400 × 203 px image between two 52 px lanes).
 
 ## Prediction database
 

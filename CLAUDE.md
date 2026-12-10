@@ -264,6 +264,53 @@ Reference only (not used by the module): `/terminals/rest/terminalbasics` (termi
 name; some names have trailing whitespace, e.g. `"Coupeville "`). 3 = Bainbridge Island,
 7 = Seattle.
 
+## API calls
+
+Every outside call the module and its collectors make, where it comes from, and how often
+(counts per day, default settings). Keep this list current when adding or changing a call,
+and note where calls could be cut.
+
+**Mirror (`node_helper.js`, one sailings entry):** a refresh every `display.updateInterval`
+(5 min) plus one a minute before each sailing from the departing terminal: ~310 refreshes/day.
+
+| Call (WSDOT) | Code | When | ~Calls/day | Logged |
+|---|---|---|---|---|
+| `scheduletoday/{dep}/{arr}` | `node_helper.js` `fetchSchedule` | every refresh | 310 | yes |
+| `vessellocations` (whole fleet) | same | every refresh | 310 | yes |
+| `terminalsailingspace/{dep}` | same | every refresh | 310 | yes |
+| `activeseasons` → `routes` → `schedroutes` → `sailings` | `sailings/timetable.js` | first fetch of each service day (retried hourly on failure) | 4 | `sailings` only |
+| `vesselbasics`, `terminallocations` | `map/referenceData.js` | at registration, then daily | 2 | no |
+| **Planned (route lanes):** `scheduletoday` for the other legs (1 more on a two-terminal route, up to 3 on a triangle) | — | every refresh | 310–930 | **no** |
+| **Planned:** `schedule/{tomorrow}/{dep}/{arr}` (per leg) | — | after the day's last sailing | 1–4 | no |
+| **Planned:** `terminalmates/{date}/{dep}` | — | daily | 1 | no |
+
+The three per-refresh calls run in parallel (`Promise.all`). Map pages make no calls of their
+own. A development machine running MagicMirror with the same config makes the same calls again.
+
+**Collection/database server (`predictive_helpers/`, every 30 min, 48 runs/day):**
+
+| Call | Code | Per run | ~Calls/day |
+|---|---|---|---|
+| WSDOT `alerts` + `terminalbulletins/{id}` × 2 | `events_bulletins.py` | 3 | 144 |
+| WSDOT `terminallocations` | `events_weather.py` | 1 | 48 |
+| Open-Meteo current weather × 2 terminals | `events_weather.py` | 2 (+ up to 3 retries each) | 96+ |
+| Google Routes `computeRoutes` × 2 | `events_traffic.py` | 2, within the free-tier guards | ~84 |
+| Open-Meteo historical forecast | `events_weather.py backfill` | by hand only | — |
+
+**Where calls could be cut** (ideas, none done):
+- **Overnight refreshes:** between the last sailing (~1 AM) and the first (~4:45 AM) the mirror
+  still refreshes every 5 min (~45 refreshes × 3 calls, soon 4+) with nothing changing. Could
+  slow down while no sailing is due for hours.
+- **Space feed at night:** `terminalsailingspace` returns HTTP 400 for every request from about
+  midnight to 3 AM (see GPIO), ~36 failing calls/night. Could be skipped in that window
+  (but STATUS intentionally reports every space failure; changing that is the owner's call).
+- **Weather's `terminallocations`:** terminal coordinates almost never change, yet are fetched
+  every run (48/day). Could be cached (e.g. daily), keeping the per-run fetch as fallback.
+- **Planned lane legs:** on a triangle route, 3 extra calls each refresh; could be skipped
+  overnight like the above. Kept every refresh by choice (cancellations and swaps).
+- **Development runs:** a development MagicMirror duplicates the mirror's calls while running;
+  stop it when not testing.
+
 ## Architecture
 
 - `MMM-WaStateFerry.js`: browser side. Sends `REGISTER` **once** on start with its merged

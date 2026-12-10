@@ -316,3 +316,28 @@ test("lanes: a failed fetch sends unavailable lanes (terminals only)", async () 
   assert.strictEqual(lanes.inbound.unavailable, true);
   assert.deepStrictEqual(lanes.outbound.boats, []);
 });
+
+test("lanes: a map registering after the first fetch gets lanes right away, not at the next refresh", async () => {
+  const helper = laneSetup();
+  helper.register(settings());
+  await settle(helper);
+  assert.ok(!helper.urls.some(u => u.includes("scheduletoday/7/3")), "no lane calls before a map asks");
+  await helper.registerMap(mapSettings({ mapLanes: true }));
+  await settle(helper);
+  for (let i = 0; i < 20; i++) await Promise.resolve(); // the leg schedules load in the background
+  await new Promise(resolve => setImmediate(resolve));
+  const { lanes } = lastPositions(helper).payload;
+  assert.ok(lanes, "lanes sent without waiting for the timer");
+  assert.deepStrictEqual([lanes.outbound.from.id, lanes.outbound.to.id], [3, 7]);
+  assert.strictEqual(helper.urls.filter(u => u.includes("scheduletoday/3/7")).length, 1, "no extra refresh: the main schedule is reused");
+  assert.strictEqual(helper.dbEndpoints.length, 3, "nothing more logged");
+});
+
+test("lanes: a map registering during the first fetch gets lanes when it finishes", async () => {
+  const helper = laneSetup();
+  helper.register(settings()); // fetch in progress
+  await helper.registerMap(mapSettings({ mapLanes: true }));
+  await settle(helper);
+  assert.ok(lastPositions(helper).payload.lanes, "built at the end of that fetch");
+  assert.strictEqual(helper.urls.filter(u => u.includes("scheduletoday/3/7")).length, 1, "no extra refresh");
+});

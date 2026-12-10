@@ -541,7 +541,9 @@ Two straight lanes inside the map's configured size: **outbound** directly above
   (`createLaneState`, in memory).
 - **Data:** `map/legSchedules.js` runs in parallel with each refresh's three calls, only while a
   map has registered with lanes on; the main leg reuses the refresh's own `scheduletoday`. Never
-  logged to the DB. A failed fetch gives `unavailableLanes` (terminals, `N/A` times); the lanes
+  logged to the DB. Pages register in any order, so a map that asks for lanes after a fetch (or
+  during one) gets them right away from that fetch's data plus the other legs' schedules
+  (`lanesFromLatest`: no extra refresh, nothing logged), not at the next refresh. A failed fetch gives `unavailableLanes` (terminals, `N/A` times); the lanes
   ride in `MAP_POSITIONS` (`lanes: { outbound, inbound }`).
 - **Page:** `laneHtml(name)` builds each lane; `renderLanes()` replaces only the lanes' content
   (no `updateDom`), on `MAP_POSITIONS` and every tick. The timer stops on `suspend()` and

@@ -61,6 +61,7 @@ module.exports = NodeHelper.create({
     this.legSchedules = null;
     this.laneState = null;
     this.latestLanes = null;
+    this.laneInputs = null; // the latest successful fetch's data, so a map that asks for lanes later gets them right away
     // Pre-departure refreshes and the DB status for the title icon
     this.departureTimer = null;
     this.dbProblem = false;
@@ -174,7 +175,12 @@ module.exports = NodeHelper.create({
     }
 
     this.mapRegistered = true;
-    if (settings.mapLanes === true) this.lanesWanted = true;
+    if (settings.mapLanes === true && !this.lanesWanted) {
+      this.lanesWanted = true;
+      // A fetch already ran without lanes (pages register in any order): build them now, not at the next refresh.
+      // A fetch in progress builds them when it finishes (see fetchSchedule).
+      if (this.laneInputs && !this.inFlight) this.lanesFromLatest();
+    }
     return this.getMapBuilder().getOrBuildMap(settings)
       .then(({ file, view }) => {
         // The view lets the page place markers with the same projection the SVG was drawn with
@@ -224,6 +230,19 @@ module.exports = NodeHelper.create({
     state.observe(Array.isArray(vessels) ? vessels : [], now);
     this.latestLanes = buildLanes({ vessels, legs, departingTerminalID, arrivingTerminalID, cancelledDepMs,
       delayMs: delayTracker.delayMs, tracks, reference, state, now });
+  },
+
+  // Lanes from the latest fetch's data plus the other legs' schedules (no full refresh, nothing logged)
+  async lanesFromLatest() {
+    const input = this.laneInputs;
+    if (!input) return;
+    const { apiKey, departingTerminalID, arrivingTerminalID, scheduleData, vessels, cancelledDepMs } = input;
+    const result = await this.getLaneParts().legSchedules.update({ apiKey, departingTerminalID, arrivingTerminalID,
+      now: Date.now(), mainSchedule: scheduleData })
+      .catch(error => { Log.warn(`[MMM-WaStateFerry] Route lanes: schedules not loaded (${error.message})`); return null; });
+    if (this.laneInputs !== input) return; // a newer fetch has replaced this data (and built its own lanes)
+    this.updateLanes({ vessels, legs: result ? result.legs : {}, departingTerminalID, arrivingTerminalID, cancelledDepMs });
+    this.publishPositions();
   },
 
   // The season's timetable, to spot sailings WSF removed from today's schedule (sailings/timetable.js)
@@ -398,10 +417,11 @@ module.exports = NodeHelper.create({
       Log.debug(`[MMM-WaStateFerry] Vessel delays (ms): ${JSON.stringify(delayTracker.snapshot())}`);
 
       // Route lanes (sent with the markers below); canceled sailings never show on them
+      const cancelledDepMs = new Set(built.sailings.filter(s => s.isCancelled).map(s => s.departingTimestamp));
+      this.laneInputs = { apiKey, departingTerminalID, arrivingTerminalID, scheduleData, vessels: vesselsData, cancelledDepMs };
       if (lanesLegs) {
         const legsResult = await lanesLegs;
-        this.updateLanes({ vessels: vesselsData, legs: legsResult ? legsResult.legs : {}, departingTerminalID, arrivingTerminalID,
-          cancelledDepMs: new Set(built.sailings.filter(s => s.isCancelled).map(s => s.departingTimestamp)) });
+        this.updateLanes({ vessels: vesselsData, legs: legsResult ? legsResult.legs : {}, departingTerminalID, arrivingTerminalID, cancelledDepMs });
       }
 
       // Map view: hand the vessel feed to the helper for ferry markers
@@ -414,6 +434,9 @@ module.exports = NodeHelper.create({
         lastUpdatedTimestamp: Date.now()
       }, routeKey);
       this.scheduleDepartureRefresh(built.sailings);
+
+      // A map asked for lanes while this fetch was running: build them now (after the list has its result)
+      if (this.lanesWanted && !lanesLegs) await this.lanesFromLatest();
 
     } catch (error) {
       Log.error(`[MMM-WaStateFerry] ${error.message}`);

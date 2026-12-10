@@ -5,6 +5,9 @@ const { createDbWriter } = require("./predictive_helpers/dbWriter");
 const { validateMapConfig, createMapBuilder } = require("./map/mapBuilder");
 const { createReferenceData } = require("./map/referenceData");
 const { buildVesselPositions } = require("./map/vesselPositions");
+const { createRouteTracks } = require("./map/routeTracks");
+const { createLegSchedules } = require("./map/legSchedules");
+const { buildLanes, createLaneState, unavailableLanes } = require("./map/laneData");
 const { buildSailings, parseWsdotDate } = require("./sailings/buildSailings");
 const { createDelayTracker } = require("./sailings/delays");
 const { createTimetable } = require("./sailings/timetable");
@@ -52,6 +55,12 @@ module.exports = NodeHelper.create({
     this.latestVesselFeed = null;
     this.latestPositions = null;
     this.mapRegistered = false;
+    // Route lanes (map.lanes): wanted once any map asks for them; built after each fetch (map/laneData.js)
+    this.lanesWanted = false;
+    this.routeTracks = null;
+    this.legSchedules = null;
+    this.laneState = null;
+    this.latestLanes = null;
     // Pre-departure refreshes and the DB status for the title icon
     this.departureTimer = null;
     this.dbProblem = false;
@@ -165,11 +174,12 @@ module.exports = NodeHelper.create({
     }
 
     this.mapRegistered = true;
+    if (settings.mapLanes === true) this.lanesWanted = true;
     return this.getMapBuilder().getOrBuildMap(settings)
       .then(({ file, view }) => {
         // The view lets the page place markers with the same projection the SVG was drawn with
         const { west, north, east, south, k, scale, width, height } = view;
-        this.sendSocketNotification("MAP_READY", { identifier, file, width, height, view: { west, north, east, south, k, scale, width, height } });
+        this.sendSocketNotification("MAP_READY", { identifier, file, width, height, laneHeight: view.laneHeight || 0, view: { west, north, east, south, k, scale, width, height } });
         this.setMapProblem(identifier, false);
         if (this.latestPositions) this.sendSocketNotification("MAP_POSITIONS", this.latestPositions);
       })
@@ -198,6 +208,24 @@ module.exports = NodeHelper.create({
     return this.reference;
   },
 
+  // Route lanes: the route tracks (read from disk once), the other legs' schedules, and arrivals between fetches
+  getLaneParts() {
+    if (!this.routeTracks) this.routeTracks = createRouteTracks({ Log });
+    if (!this.legSchedules) this.legSchedules = createLegSchedules({ Log });
+    if (!this.laneState) this.laneState = createLaneState();
+    return { tracks: this.routeTracks, legSchedules: this.legSchedules, state: this.laneState };
+  },
+
+  // Called by fetchSchedule() after a successful fetch (before the markers are sent, which carry the lanes)
+  updateLanes({ vessels, legs, departingTerminalID, arrivingTerminalID, cancelledDepMs }) {
+    const { tracks, state } = this.getLaneParts();
+    const now = Date.now();
+    const reference = this.reference ? this.reference.get() : { abbrevById: {}, terminals: [] };
+    state.observe(Array.isArray(vessels) ? vessels : [], now);
+    this.latestLanes = buildLanes({ vessels, legs, departingTerminalID, arrivingTerminalID, cancelledDepMs,
+      delayMs: delayTracker.delayMs, tracks, reference, state, now });
+  },
+
   // The season's timetable, to spot sailings WSF removed from today's schedule (sailings/timetable.js)
   getTimetable() {
     if (!this.timetable) this.timetable = createTimetable({ Log });
@@ -215,6 +243,7 @@ module.exports = NodeHelper.create({
     if (!this.latestVesselFeed) return;
     const reference = this.reference ? this.reference.get() : { abbrevById: {}, terminals: [] };
     this.latestPositions = buildVesselPositions({ ...this.latestVesselFeed, reference });
+    if (this.lanesWanted && this.latestLanes) this.latestPositions.lanes = this.latestLanes;
     if (this.mapRegistered) this.sendSocketNotification("MAP_POSITIONS", this.latestPositions);
   },
 
@@ -301,6 +330,14 @@ module.exports = NodeHelper.create({
     // Sailing space is per departing terminal; filtered to arriving terminal below
     const spaceUrl = `${API}/terminals/rest/terminalsailingspace/${departingTerminalID}?apiaccesscode=${apiKey}`;
 
+    // Route lanes: the other legs' schedules load alongside the three calls below (never logged)
+    let resolveMain = () => {};
+    const lanesLegs = this.lanesWanted
+      ? this.getLaneParts().legSchedules.update({ apiKey, departingTerminalID, arrivingTerminalID, now: Date.now(),
+        mainSchedule: new Promise(resolve => { resolveMain = resolve; }) })
+        .catch(error => { Log.warn(`[MMM-WaStateFerry] Route lanes: schedules not loaded (${error.message})`); return null; })
+      : null;
+
     try {
       // Sailing space is optional: a failed request resolves to null instead of rejecting
       const [scheduleRes, vesselsRes, spaceRes] = await Promise.all([
@@ -326,6 +363,7 @@ module.exports = NodeHelper.create({
       if (!vesselsRes.ok) throw new Error(`HTTP ${vesselsRes.status} on vessel locations`);
 
       const scheduleData = JSON.parse(scheduleText);
+      resolveMain(scheduleData);
       const vesselsData = JSON.parse(vesselsText);
 
       // Sailing space failures are logged but never shown on screen; space fields fall back to null
@@ -359,6 +397,13 @@ module.exports = NodeHelper.create({
       });
       Log.debug(`[MMM-WaStateFerry] Vessel delays (ms): ${JSON.stringify(delayTracker.snapshot())}`);
 
+      // Route lanes (sent with the markers below); canceled sailings never show on them
+      if (lanesLegs) {
+        const legsResult = await lanesLegs;
+        this.updateLanes({ vessels: vesselsData, legs: legsResult ? legsResult.legs : {}, departingTerminalID, arrivingTerminalID,
+          cancelledDepMs: new Set(built.sailings.filter(s => s.isCancelled).map(s => s.departingTimestamp)) });
+      }
+
       // Map view: hand the vessel feed to the helper for ferry markers
       this.recordVesselFeed(vesselsData, built.routeVesselIDs, departingTerminalID, arrivingTerminalID);
 
@@ -373,6 +418,14 @@ module.exports = NodeHelper.create({
     } catch (error) {
       Log.error(`[MMM-WaStateFerry] ${error.message}`);
       this.sendResult("FERRY_ERROR", { message: error.message }, routeKey);
+      // Route lanes: terminals only, "N/A" for the times (the map's markers keep their last positions)
+      resolveMain(null);
+      if (lanesLegs) {
+        await lanesLegs;
+        const reference = this.reference ? this.reference.get() : { abbrevById: {}, terminals: [] };
+        this.latestLanes = unavailableLanes({ departingTerminalID, arrivingTerminalID, reference });
+        this.publishPositions();
+      }
     }
   }
 });

@@ -1,5 +1,6 @@
 // Map view reference data that rarely changes: vessel abbreviations (vesselbasics) and terminal
-// positions (terminallocations). Fetched when the sailings entry registers, then once a day.
+// positions and abbreviations (terminallocations; the abbreviations label the route lanes).
+// Fetched when the sailings entry registers, then once a day.
 // Kept in memory only; not logged to the prediction DB. A failed fetch keeps the previous data.
 
 const REFRESH_MS = 24 * 60 * 60 * 1000;
@@ -26,7 +27,7 @@ function createReferenceData({ Log, onUpdate = () => {} }) {
         abbrevById: Object.fromEntries(basics.map(v => [v.VesselID, v.VesselAbbrev])),
         terminals: locations
           .filter(t => Number.isFinite(t.Latitude) && Number.isFinite(t.Longitude))
-          .map(t => ({ id: t.TerminalID, name: String(t.TerminalName || "").trim(), lat: t.Latitude, lon: t.Longitude }))
+          .map(t => ({ id: t.TerminalID, name: String(t.TerminalName || "").trim(), abbr: String(t.TerminalAbbrev || "").trim(), lat: t.Latitude, lon: t.Longitude }))
       };
       onUpdate(data);
     } catch (error) {

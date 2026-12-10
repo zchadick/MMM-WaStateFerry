@@ -59,7 +59,7 @@ test("terminals are marked departing, arriving, or other, with full names", () =
 
 const API_BODIES = {
   vesselbasics: [{ VesselID: 25, VesselAbbrev: "PUY" }, { VesselID: 37, VesselAbbrev: "WEN" }],
-  terminallocations: [{ TerminalID: 7, TerminalName: "Seattle ", Latitude: 47.6025, Longitude: -122.3405 }]
+  terminallocations: [{ TerminalID: 7, TerminalName: "Seattle ", TerminalAbbrev: "P52", Latitude: 47.6025, Longitude: -122.3405 }]
 };
 const stubFetch = (bodies, calls) => async url => {
   calls.push(url);
@@ -76,7 +76,7 @@ test("reference data: loads abbreviations and terminals (names trimmed), and not
   await ref.start("test-key");
   ref.stop();
   assert.deepStrictEqual(ref.get().abbrevById, { 25: "PUY", 37: "WEN" });
-  assert.deepStrictEqual(ref.get().terminals, [{ id: 7, name: "Seattle", lat: 47.6025, lon: -122.3405 }]);
+  assert.deepStrictEqual(ref.get().terminals, [{ id: 7, name: "Seattle", abbr: "P52", lat: 47.6025, lon: -122.3405 }]);
   assert.strictEqual(updates, 1);
   assert.strictEqual(calls.length, 2);
 });
@@ -260,5 +260,102 @@ test("page: MAP_POSITIONS updates only the marker overlay", () => {
   m.socketNotificationReceived("MAP_POSITIONS", { terminals: [], vessels: [{ id: 25, label: "PUY", lat: 47.65, lon: -122.45, heading: 0, state: "toArriving" }] });
   assert.match(overlay.innerHTML, /PUY/);
   assert.strictEqual(domUpdates, 0, "the map is not re-rendered");
+  delete global.document;
+});
+
+// ---- Page: route lanes ----
+
+global.WaStateFerryLaneMath = require("../map/laneMath"); // loaded with getScripts on the page
+
+const STRAIGHT = { timeFraction: [0, 1], distanceFraction: [0, 1] };
+const NOW = Date.UTC(2026, 11, 9, 16, 10); // 8:10 AM in Seattle
+const end = (id, abbr, kind) => ({ id, abbr, kind });
+// A 400 px lane: squares centered 24 px from each side, dock points (shares 0 and 1) at 52 and 348… px
+const lanePage = (lanes, configOverrides) => {
+  const m = mapPage(configOverrides);
+  m.map = { ...m.map, width: 400, laneHeight: 52 };
+  m.positions = { terminals: [], vessels: [], lanes };
+  return m;
+};
+const outboundLane = (boats, times = null) => ({ from: end(3, "BBI", "departing"), to: end(7, "P52", "arriving"), table: STRAIGHT, boats, times });
+const inboundLane = (boats, times = null) => ({ from: end(7, "P52", "arriving"), to: end(3, "BBI", "departing"), table: STRAIGHT, boats, times });
+const crossing = (timeShare, atMs = NOW) => ({ id: 25, abbr: "PUY", state: "crossing", fix: { timeShare, atMs, expectedMs: 30 * MIN } });
+const MIN = 60 * 1000;
+const boatLeft = html => Number(/lane-boat [^"]*" style="left: ([\d.]+)px/.exec(html)[1]);
+
+test("lanes page: a crossing boat outbound sits at its share, with the fill, arrow, name and times", () => {
+  const m = lanePage({ outbound: outboundLane([crossing(0.5)], { from: { ms: Date.UTC(2026, 11, 9, 16, 2), actual: true }, to: { ms: Date.UTC(2026, 11, 9, 16, 34), actual: false } }), inbound: inboundLane([]) });
+  const html = m.laneHtml("outbound", NOW);
+  assert.strictEqual(boatLeft(html), 200, "halfway between the dock points 52 and 348");
+  assert.match(html, /lane-line traveled" style="left: 31\.0px; width: 169\.0px; border-color: #d8c8a0;"/);
+  assert.match(html, /lane-boat-name">PUY<\/div><i class="fa-solid fa-location-arrow" style="color: #d8c8a0; transform: rotate\(45deg\);"/);
+  assert.match(html, /lane-terminal left" style="color: #7fa7c9;"><div class="lane-abbr">BBI<\/div>/);
+  assert.match(html, /lane-terminal right" style="color: #d8c8a0;"><div class="lane-abbr">P52<\/div>/);
+  assert.match(html, /left[^]*class="actual">8:02 AM <span class="tag">\(actual\)/);
+  assert.match(html, /right[^]*class="estimated">8:34 AM <span class="tag">\(estimated\)/);
+  assert.match(html, /lane-label">OUTBOUND</);
+});
+
+test("lanes page: between fetches a crossing boat moves on with time, capped at the arrival dock", () => {
+  const m = lanePage({ outbound: outboundLane([crossing(0.25)]), inbound: inboundLane([]) });
+  assert.strictEqual(boatLeft(m.laneHtml("outbound", NOW)), 126);
+  assert.strictEqual(boatLeft(m.laneHtml("outbound", NOW + 15 * MIN)), 274, "0.25 + 15/30 = 0.75");
+  assert.strictEqual(boatLeft(m.laneHtml("outbound", NOW + 120 * MIN)), 348, "never past 1.0");
+});
+
+test("lanes page: inbound runs right to left; a waiting boat gets a direction mark, not-here is dimmed, no fill", () => {
+  const m = lanePage({ outbound: outboundLane([]), inbound: inboundLane([{ id: 37, abbr: "WEN", state: "notHere" }]) });
+  const html = m.laneHtml("inbound", NOW);
+  assert.strictEqual(boatLeft(html), 348, "at the origin's dock point, on the right");
+  assert.match(html, /lane-direction left not-here" style="left: 333\.0px;"/);
+  assert.match(html, /lane-boat state-notHere/);
+  assert.match(html, /fa-anchor/);
+  assert.doesNotMatch(html, /traveled/);
+  assert.match(html, /lane-terminal left[^>]*><div class="lane-abbr">BBI/, "the departing terminal stays on the left");
+  assert.match(html, /lane-label">INBOUND</);
+});
+
+test("lanes page: an arrived boat sits at the arrival dock with a full fill", () => {
+  const m = lanePage({ outbound: outboundLane([{ id: 25, abbr: "PUY", state: "arrived" }]), inbound: inboundLane([]) });
+  const html = m.laneHtml("outbound", NOW);
+  assert.strictEqual(boatLeft(html), 348);
+  assert.match(html, /traveled" style="left: 31\.0px; width: 338\.0px;/);
+  assert.doesNotMatch(html, /lane-direction/);
+});
+
+test("lanes page: unavailable lanes show terminals and N/A only; names are escaped", () => {
+  const lane = { ...outboundLane([]), from: end(3, "<B>", "departing"), unavailable: true };
+  const html = lanePage({ outbound: lane, inbound: inboundLane([]) }).laneHtml("outbound", NOW);
+  assert.strictEqual((html.match(/N\/A/g) || []).length, 2);
+  assert.doesNotMatch(html, /lane-boat/);
+  assert.match(html, /&lt;B&gt;/);
+});
+
+test("lanes page: nothing without lanes (lanes off, or no data yet)", () => {
+  const m = lanePage(undefined);
+  assert.strictEqual(m.laneHtml("outbound", NOW), "");
+  const off = lanePage({ outbound: outboundLane([crossing(0.5)]), inbound: inboundLane([]) });
+  off.map.laneHeight = 0;
+  assert.strictEqual(off.laneHtml("outbound", NOW), "");
+});
+
+test("lanes page: MAP_POSITIONS updates only the lanes and markers; the timer stops while hidden", () => {
+  const m = lanePage({ outbound: outboundLane([crossing(0.5)]), inbound: inboundLane([]) });
+  const elements = { outbound: { innerHTML: "" }, inbound: { innerHTML: "" }, markers: { innerHTML: "" } };
+  global.document = { querySelector: s => (s.endsWith(".outbound") ? elements.outbound : s.endsWith(".inbound") ? elements.inbound : elements.markers) };
+  let domUpdates = 0;
+  m.updateDom = () => domUpdates++;
+  m.socketNotificationReceived("MAP_POSITIONS", m.positions);
+  assert.match(elements.outbound.innerHTML, /PUY/);
+  assert.match(elements.inbound.innerHTML, /INBOUND/);
+  assert.strictEqual(domUpdates, 0);
+
+  m.startLaneTimer();
+  assert.ok(m.laneTimer, "ticking");
+  m.suspend();
+  assert.strictEqual(m.laneTimer, null);
+  m.resume();
+  assert.ok(m.laneTimer);
+  m.stopLaneTimer();
   delete global.document;
 });

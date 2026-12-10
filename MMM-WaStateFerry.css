@@ -178,6 +178,123 @@
     margin-top: 2px;
 }
 
+/* Route lanes (map.lanes): outbound above the map, inbound below, each the map's width.
+   Positions are set by the page (laneHtml); sizes are fixed to fit the lane height (52 px). */
+.MMM-WaStateFerry-lane {
+    position: relative;
+    line-height: 1;
+    text-align: left;
+}
+
+.MMM-WaStateFerry-lane .lane-line {
+    position: absolute;
+    top: 22px;
+    height: 0;
+}
+
+.MMM-WaStateFerry-lane .lane-line.remaining {
+    border-top: 2px dotted #4a4a4a;
+    margin-top: 0.5px;
+}
+
+.MMM-WaStateFerry-lane .lane-line.traveled {
+    border-top: 3px solid;
+    opacity: 0.45;
+}
+
+/* Terminals: abbreviation above the square, time below, aligned to the outer edge */
+.MMM-WaStateFerry-lane .lane-terminal {
+    position: absolute;
+    top: 0;
+    white-space: nowrap;
+}
+
+.MMM-WaStateFerry-lane .lane-terminal.left { left: 17px; text-align: left; }
+.MMM-WaStateFerry-lane .lane-terminal.right { right: 17px; text-align: right; }
+
+.MMM-WaStateFerry-lane .lane-abbr {
+    font-size: 12px;
+    line-height: 15px;
+    height: 15px;
+}
+
+.MMM-WaStateFerry-lane .lane-terminal i {
+    display: block;
+    font-size: 13px;
+    line-height: 13px;
+    margin-top: 2px;
+    width: max-content;
+}
+
+.MMM-WaStateFerry-lane .lane-terminal.right i { margin-left: auto; }
+
+.MMM-WaStateFerry-lane .lane-time {
+    font-size: 11px;
+    line-height: 13px;
+    margin-top: 3px;
+}
+
+.MMM-WaStateFerry-lane .actual { color: #ddd; font-style: normal; }
+.MMM-WaStateFerry-lane .estimated { color: #999; font-style: italic; }
+.MMM-WaStateFerry-lane .na { color: #777; }
+.MMM-WaStateFerry-lane .tag { font-size: 10px; color: #777; }
+
+/* Boats: name above the icon; docked anchors light gray; the next boat not at its dock yet dimmed */
+.MMM-WaStateFerry-lane .lane-boat {
+    position: absolute;
+    top: 0;
+    z-index: 2;
+    transform: translateX(-50%);
+    text-align: center;
+    white-space: nowrap;
+}
+
+.MMM-WaStateFerry-lane .lane-boat i {
+    display: block;
+    font-size: 15px;
+    line-height: 18px;
+    width: max-content;
+    margin: 0 auto;
+    color: #ccc;
+}
+
+.MMM-WaStateFerry-lane .lane-boat-name {
+    font-size: 11px;
+    line-height: 13px;
+    margin-bottom: 1px;
+    color: #9a9a9a;
+}
+
+.MMM-WaStateFerry-lane .lane-boat.state-notHere,
+.MMM-WaStateFerry-lane .lane-direction.not-here {
+    opacity: 0.35;
+}
+
+/* Small triangle beside a boat waiting at its origin, pointing the way it will go */
+.MMM-WaStateFerry-lane .lane-direction {
+    position: absolute;
+    top: 19.5px;
+    width: 0;
+    height: 0;
+    border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+    transform: translateX(-50%);
+}
+
+.MMM-WaStateFerry-lane .lane-direction.right { border-left: 7px solid #ccc; }
+.MMM-WaStateFerry-lane .lane-direction.left { border-right: 7px solid #ccc; }
+
+.MMM-WaStateFerry-lane .lane-label {
+    position: absolute;
+    left: 50%;
+    top: 34px;
+    transform: translateX(-50%);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: #777;
+    white-space: nowrap;
+}
+
 /* Title icon turns red while the prediction DB is configured but has a problem (see README) */
 .MMM-WaStateFerry-header .ferry-icon.db-problem {
     color: #ff6b6b;

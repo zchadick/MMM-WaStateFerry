@@ -6,6 +6,10 @@
     </ul>
   </div>
 {% elif map.status == "ready" %}
+  <!-- Route lanes (map.lanes): outbound above the map, inbound below; updates replace only each lane's content -->
+  {% if map.laneHeight > 0 %}
+  <div class="MMM-WaStateFerry-lane outbound" style="width: {{ map.width }}px; height: {{ map.laneHeight }}px;">{{ outboundHtml | safe }}</div>
+  {% endif %}
   <!-- Map image (built once and cached); edges fade to black via a CSS mask on the container -->
   <div class="MMM-WaStateFerry-map{% if edgeFadePercent > 0 %} edge-fade{% endif %}"
        style="width: {{ map.width }}px; height: {{ map.height }}px; --map-edge-fade: {{ edgeFadePercent }}%;">
@@ -13,6 +17,9 @@
     <!-- Ferry and terminal markers; position updates replace only this overlay's content -->
     <div class="MMM-WaStateFerry-map-markers">{{ markersHtml | safe }}</div>
   </div>
+  {% if map.laneHeight > 0 %}
+  <div class="MMM-WaStateFerry-lane inbound" style="width: {{ map.width }}px; height: {{ map.laneHeight }}px;">{{ inboundHtml | safe }}</div>
+  {% endif %}
 {% else %}
   <div class="dimmed small">Loading map…</div>
 {% endif %}

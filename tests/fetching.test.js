@@ -216,7 +216,7 @@ test("a map registration doesn't start fetching and gets its own MAP_READY", asy
   assert.strictEqual(helper.fetchCycles, 0, "no fetch from a map");
   assert.strictEqual(helper.routeKey, null, "the map doesn't set the route");
   assert.deepStrictEqual(helper.sent, [{ notification: "MAP_READY",
-    payload: { identifier: "module_9_MMM-WaStateFerry", file: "0123456789abcdef.svg", width: 400, height: 307, view: VIEW } }]);
+    payload: { identifier: "module_9_MMM-WaStateFerry", file: "0123456789abcdef.svg", width: 400, height: 307, laneHeight: 0, view: VIEW } }]);
 });
 
 test("invalid map settings get MAP_ERROR with the messages", async () => {
@@ -257,4 +257,62 @@ test("no map warning when a sailings entry registers (before or after the map)",
   await advance(after, 2 * MINUTE);
   assert.strictEqual(warnings.filter(w => /sailings entry/.test(w)).length, 0);
   assert.strictEqual(after.routeKey, "3-7", "the sailings entry sets the route");
+});
+
+// ---- Route lanes (map.lanes) ----
+
+// Records every DB row's endpoint and every URL fetched; legs answer with the main body, terminalmates with 7
+const laneSetup = () => {
+  const helper = setup();
+  // As mapBuilder's computeView: the lane height is part of the view when lanes are on
+  helper.mapBuilder = { getOrBuildMap: async s => ({ file: "0123456789abcdef.svg", view: { ...VIEW, laneHeight: s.mapLanes ? 52 : 0 } }) };
+  helper.failMain = false;
+  helper.dbEndpoints = [];
+  helper.dbWriter = { write: (config, rows) => rows.forEach(r => helper.dbEndpoints.push(r.endpoint)) };
+  helper.urls = [];
+  global.fetch = async url => {
+    helper.urls.push(url);
+    if (url.includes("terminalmates")) return new Response(JSON.stringify([{ ArrivingTerminalID: 7 }]), { status: 200 });
+    if (helper.failMain && url.includes("scheduletoday/3/7")) return new Response("down", { status: 503 });
+    const endpoint = Object.keys(BODIES).find(name => url.includes(name));
+    return new Response(JSON.stringify(BODIES[endpoint] ?? []), { status: 200 });
+  };
+  return helper;
+};
+const lastPositions = helper => [...helper.sent].reverse().find(m => m.notification === "MAP_POSITIONS");
+
+test("lanes on: MAP_READY has the lane height, MAP_POSITIONS carries both lanes, leg calls aren't logged", async () => {
+  const helper = laneSetup();
+  await helper.registerMap(mapSettings({ mapLanes: true }));
+  assert.strictEqual(helper.sent[0].payload.laneHeight, 52);
+  helper.register(settings());
+  await settle(helper);
+  const { lanes } = lastPositions(helper).payload;
+  assert.deepStrictEqual([lanes.outbound.from.id, lanes.outbound.to.id, lanes.inbound.from.id, lanes.inbound.to.id], [3, 7, 7, 3]);
+  assert.ok(helper.urls.some(u => u.includes("scheduletoday/7/3")), "the other leg is fetched");
+  assert.deepStrictEqual([...new Set(helper.dbEndpoints)].sort(), ["scheduletoday", "terminalsailingspace", "vessellocations"]);
+  assert.strictEqual(helper.dbEndpoints.length, 3, "only the three refresh rows are logged");
+});
+
+test("lanes off: no lane height, no lanes, no extra calls", async () => {
+  const helper = laneSetup();
+  await helper.registerMap(mapSettings({ mapLanes: false }));
+  assert.strictEqual(helper.sent[0].payload.laneHeight, 0);
+  helper.register(settings());
+  await settle(helper);
+  assert.strictEqual(lastPositions(helper).payload.lanes, undefined);
+  assert.ok(!helper.urls.some(u => u.includes("scheduletoday/7/3") || u.includes("terminalmates")));
+});
+
+test("lanes: a failed fetch sends unavailable lanes (terminals only)", async () => {
+  const helper = laneSetup();
+  await helper.registerMap(mapSettings({ mapLanes: true }));
+  helper.register(settings());
+  await settle(helper);
+  helper.failMain = true;
+  await advance(helper, 5 * MINUTE);
+  const { lanes } = lastPositions(helper).payload;
+  assert.strictEqual(lanes.outbound.unavailable, true);
+  assert.strictEqual(lanes.inbound.unavailable, true);
+  assert.deepStrictEqual(lanes.outbound.boats, []);
 });
